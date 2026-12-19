@@ -38,6 +38,7 @@ class MunicipalContact:
     boundary_quality: str
     confidence: str
     area_km2: float
+    boundary_status: str = ""
 
     @property
     def primary_email(self) -> str:
@@ -94,6 +95,7 @@ class MunicipalDirectory:
                 boundary_quality=properties.get("boundary_quality", ""),
                 confidence=properties.get("confidence", ""),
                 area_km2=float(properties.get("area_km2", 0.0) or 0.0),
+                boundary_status=str(record.get("boundary_status", "")),
             )
             self._geometries.append(geometry)
             self._entries.append(contact)
@@ -148,7 +150,10 @@ class MunicipalDirectory:
             "ward_matched": False,
             "municipal_matched": True,
             "match_type": "municipal_polygon",
+            "routing_tier": 2,
             "boundary_quality": contact.boundary_quality,
+            "boundary_status": contact.boundary_status,
+            "needs_manual_review": contact.boundary_status == "needs_review",
             "confidence": contact.confidence,
             "area_km2": contact.area_km2,
             "jurisdiction": contact.jurisdiction,

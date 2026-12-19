@@ -153,12 +153,15 @@ class VLMResult(dict):
 
 def extract_and_validate_json(raw_text: str) -> dict[str, Any]:
     """
-    Parse raw model output, strip markdown fences, and enforce the civic waste schema.
+    Parse raw model output, strip reasoning tags/markdown fences, and enforce schema.
 
     Raises:
         ValueError: If JSON is invalid or fails schema constraints.
     """
     cleaned = raw_text.strip()
+
+    # Reasoning models (e.g. Qwen3.8) may emit <think>...</think> before JSON.
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", cleaned, flags=re.IGNORECASE).strip()
 
     match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
     if match:
@@ -216,6 +219,8 @@ def build_chat_completion_payload(
     system_prompt: str = SYSTEM_PROMPT,
     user_prompt: str = "Analyze this image for civic garbage reporting according to the system instructions.",
     json_mode: bool = True,
+    max_tokens: int = 1500,
+    reasoning_effort: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Build an OpenAI-compatible vision payload with base64 image encoding.
@@ -226,6 +231,8 @@ def build_chat_completion_payload(
         system_prompt: System role prompt.
         user_prompt: User instruction text.
         json_mode: Whether the provider supports ``response_format=json_object``.
+        max_tokens: Maximum output (and reasoning, where applicable) tokens.
+        reasoning_effort: Optional reasoning effort hint (e.g. ``"low"``).
 
     Returns:
         JSON-serializable request payload.
@@ -246,10 +253,12 @@ def build_chat_completion_payload(
             },
         ],
         "temperature": 0.0,
-        "max_tokens": 1500,
+        "max_tokens": max_tokens,
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     return payload
 
 
@@ -436,6 +445,7 @@ async def analyze_with_vlm(
 
                 max_attempts = max(0, provider.max_retries) + 1
                 json_mode = model.json_mode
+                reasoning_effort = model.reasoning_effort
 
                 for attempt in range(1, max_attempts + 1):
                     remaining = deadline - time.monotonic()
@@ -451,6 +461,8 @@ async def analyze_with_vlm(
                         image_bytes=image_bytes,
                         model=model.id,
                         json_mode=json_mode,
+                        max_tokens=model.max_tokens or 1500,
+                        reasoning_effort=reasoning_effort,
                     )
                     logger.info(
                         "Attempting VLM analysis via [%s] (model: %s, attempt %d/%d, json_mode=%s)...",
@@ -644,13 +656,14 @@ async def analyze_with_vlm(
 
                     if kind == FailureKind.BAD_REQUEST:
                         CIRCUIT_BREAKER.record_failure(m_key, 300.0, kind.value)
-                        if json_mode and attempt < max_attempts:
+                        if (json_mode or reasoning_effort is not None) and attempt < max_attempts:
                             logger.info(
-                                "%s/%s rejected JSON mode; retrying without response_format.",
+                                "%s/%s rejected request options; retrying without response_format/reasoning_effort.",
                                 provider.name,
                                 model.id,
                             )
                             json_mode = False
+                            reasoning_effort = None
                             VLM_METRICS.record_retry()
                             continue
                         break

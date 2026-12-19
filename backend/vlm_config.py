@@ -35,6 +35,8 @@ class VLMModelConfig:
 
     id: str
     json_mode: bool = True
+    reasoning_effort: Optional[str] = None
+    max_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,20 @@ class VLMProviderConfig:
             "endpoint": self.endpoint,
             "api_key_env": self.api_key_env,
             "models": [
-                {"id": model.id, "json_mode": model.json_mode}
+                {
+                    "id": model.id,
+                    "json_mode": model.json_mode,
+                    **(
+                        {"reasoning_effort": model.reasoning_effort}
+                        if model.reasoning_effort is not None
+                        else {}
+                    ),
+                    **(
+                        {"max_tokens": model.max_tokens}
+                        if model.max_tokens is not None
+                        else {}
+                    ),
+                }
                 for model in self.models
             ],
             "timeout_seconds": self.timeout_seconds,
@@ -108,12 +123,29 @@ def _parse_provider(raw: Any, index: int) -> VLMProviderConfig:
     models: list[VLMModelConfig] = []
     seen_ids: set[str] = set()
     for model_index, item in enumerate(raw_models):
+        reasoning_effort: Optional[str] = None
+        max_tokens: Optional[int] = None
         if isinstance(item, str):
             model_id = item.strip()
             json_mode = True
         elif isinstance(item, dict):
             model_id = str(item.get("id", "")).strip()
             json_mode = bool(item.get("json_mode", True))
+            raw_effort = item.get("reasoning_effort")
+            if raw_effort is not None:
+                reasoning_effort = str(raw_effort).strip() or None
+            raw_max_tokens = item.get("max_tokens")
+            if raw_max_tokens is not None:
+                try:
+                    max_tokens = int(raw_max_tokens)
+                except (TypeError, ValueError) as exc:
+                    raise ProviderConfigError(
+                        f"providers[{index}].models[{model_index}].max_tokens must be an integer"
+                    ) from exc
+                _require(
+                    1 <= max_tokens <= 65536,
+                    f"providers[{index}].models[{model_index}].max_tokens must be between 1 and 65536",
+                )
         else:
             raise ProviderConfigError(
                 f"providers[{index}].models[{model_index}] must be a string or object"
@@ -127,7 +159,14 @@ def _parse_provider(raw: Any, index: int) -> VLMProviderConfig:
             f"providers[{index}] has duplicate model id '{model_id}'",
         )
         seen_ids.add(model_id)
-        models.append(VLMModelConfig(id=model_id, json_mode=json_mode))
+        models.append(
+            VLMModelConfig(
+                id=model_id,
+                json_mode=json_mode,
+                reasoning_effort=reasoning_effort,
+                max_tokens=max_tokens,
+            )
+        )
 
     timeout_raw = raw.get("timeout_seconds", 10.0)
     try:

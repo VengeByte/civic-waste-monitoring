@@ -9,12 +9,14 @@ A FastAPI + modern citizen-friendly web application that turns a photo of uncoll
 
 ```
 photo + map location pin
-   → OpenCV PII redaction (faces, vehicle plates, 51×51 Gaussian blur via bundled cascades)
-   → multi-provider VLM inspection (Gemini → OpenRouter fallback)
-   → strict JSON schema validation
-   → 4-tier municipal authority routing (Ward → Corporation → State ULB Directorate → Central)
+   → EXIF orientation normalization, downscaling cap, & metadata stripping
+   → Local ONNX (YuNet + YOLOv9-T) + Haar fallback PII redaction (padded 51×51 Gaussian blur, fail-closed)
+   → multi-provider VLM inspection (Gemini → Groq → OpenRouter fallback)
+   → strict JSON schema validation (strips <think> blocks & markdown fences)
+   → 4-tier municipal authority routing (Ward → Corporation → State/City Directory → Central Fallback)
+   → 30m Haversine spatial deduplication check + SQLite/disk persistence
    → official complaint letter with JPEG evidence attached
-   → Gmail Compose opens directly with prefilled recipient, complaint body & photo attached
+   → Gmail Compose opens directly with prefilled recipient, complaint body & photo attached (reuses active session)
 ```
 
 ---
@@ -43,15 +45,16 @@ The application is configured for deployment on [Render](https://render.com) as 
 ### Service Settings
 * **Environment**: `Python 3`
 * **Build Command**: `pip install -r requirements.txt`
-* **Start Command**: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1`
+* **Start Command**: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
 
-> **Why `--workers 1`?** Temporary evidence photo tokens, circuit breakers, and Google OAuth state tokens are maintained in an in-memory session store (`GoogleSessionStore`). A single worker process guarantees that OAuth callbacks and evidence downloads route to the exact process that initiated them.
+> **Persistence Note:** Evidence metadata, Gmail OAuth sessions, OAuth CSRF states, and the Nominatim reverse-geocode cache are persisted in SQLite WAL mode (`STATE_DB_PATH`, default `.data/civic_state.db`) with sanitized JPEG evidence stored on bounded local disk (`EVIDENCE_DATA_DIR`, default `.data/evidence`). For multi-instance horizontal scaling, mount shared storage or swap `backend/storage.py` for Redis/Postgres + object storage.
 
 ### Required Environment Variables on Render
 
 | Variable | Description / Source |
 |---|---|
 | `GEMINI_API_KEY` | Primary VLM key from [Google AI Studio](https://aistudio.google.com/app/apikey) |
+| `GROQ_API_KEY` | Optional fast vision fallback key from [Groq](https://console.groq.com/) |
 | `OPENROUTER_API_KEY` | Secondary fallback VLM key from [OpenRouter](https://openrouter.ai/) |
 | `GOOGLE_CLIENT_ID` | OAuth 2.0 Web Client ID from Google Cloud Console |
 | `GOOGLE_CLIENT_SECRET` | OAuth 2.0 Client Secret from Google Cloud Console |
@@ -65,6 +68,7 @@ The application is configured for deployment on [Render](https://render.com) as 
 | Variable | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` | — | Google Gemini key (primary VLM provider) |
+| `GROQ_API_KEY` | — | Groq key (optional fast vision fallback) |
 | `OPENROUTER_API_KEY` | — | OpenRouter key (fallback VLM provider) |
 | `VLM_CONFIG_PATH` | `backend/vlm_providers.json` | Path to provider/model routing registry |
 | `VLM_TOTAL_TIMEOUT_SECONDS` | `30` | End-to-end VLM fallback deadline |
@@ -74,10 +78,23 @@ The application is configured for deployment on [Render](https://render.com) as 
 | `GOOGLE_CLIENT_ID` | — | Gmail OAuth client ID |
 | `GOOGLE_CLIENT_SECRET` | — | Gmail OAuth client secret |
 | `GOOGLE_REDIRECT_URI` | derived | Redirect URI matching Google Cloud Console exactly |
-| `PUBLIC_BASE_URL` | request origin | Public base URL used for OAuth and evidence links |
+| `PUBLIC_BASE_URL` | request origin | Public base URL used for OAuth, CORS, and evidence links |
+| `CORS_ALLOW_ORIGINS` | localhost dev origins | Explicit allowed origins (wildcards stripped when credentials are enabled) |
+| `MAX_UPLOAD_BYTES` | `10485760` | Maximum photo upload size (10 MiB) |
+| `RATE_LIMIT_REPORT_MAX` | `15` | Per-IP `/api/report` requests per window |
+| `RATE_LIMIT_EMAIL_MAX` | `10` | Per-IP `/api/reports/{id}/email` requests per window |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window rate-limit duration |
+| `TRUST_PROXY_HEADERS` | `0` | Set `1` behind a trusted reverse proxy to read `X-Forwarded-For` |
+| `PRIVACY_FAIL_CLOSED` | `1` | Abort upload (`503`) if PII detectors fail to load |
+| `MAX_IMAGE_EDGE_PX` | `1600` | Downscale oversized images before PII detection and VLM upload |
+| `STATE_DB_PATH` | `.data/civic_state.db` | SQLite WAL database for reports, OAuth sessions, and geocode cache |
+| `EVIDENCE_DATA_DIR` | `.data/evidence` | Bounded local directory for sanitized evidence JPEGs |
 | `EVIDENCE_TTL_SECONDS` | `86400` | Evidence-link lifetime (24 hours) |
-| `EVIDENCE_MAX_ENTRIES` | `100` | Maximum in-memory evidence photo buffer |
-| `CENTRAL_GRIEVANCE_EMAIL` | `grievance.central@chd.nic.in` | Fallback recipient for unmapped coordinates |
+| `EVIDENCE_MAX_ENTRIES` | `500` | Maximum retained evidence records |
+| `NOMINATIM_CACHE_TTL_SECONDS` | `604800` | Reverse-geocode spatial cache TTL (7 days) |
+| `NOMINATIM_MIN_INTERVAL_SECONDS` | `1.0` | Minimum spacing between uncached Nominatim requests |
+| `CENTRAL_GRIEVANCE_EMAIL` | `""` (empty) | Optional fallback recipient for unmapped coordinates (otherwise links CPGRAMS `https://pgportal.gov.in`) |
+| `PRIVACY_CONTACT_EMAIL` | `""` (empty) | Optional contact email shown if `frontend/privacy.html` is absent |
 | `SMTP_HOST` / `SMTP_PORT` | — | Optional legacy server-side SMTP delivery |
 
 Provider and model selection lives in [`backend/vlm_providers.json`](backend/vlm_providers.json). Each provider names an environment variable, never a raw secret.
@@ -86,13 +103,13 @@ Provider and model selection lives in [`backend/vlm_providers.json`](backend/vlm
 
 ## Local Privacy & PII Anonymization
 
-Before any image is sent to an external AI provider or saved as evidence, the backend runs local computer vision anonymization:
+Before any image is sent to an external AI provider or saved as evidence, the backend runs local CPU-only computer vision anonymization:
 
-1. **Facial Detection**: Identifies human faces using frontal face Haar cascades.
-2. **License Plate Detection**: Identifies vehicle registration plates using Russian/international plate Haar cascades.
-3. **Heavy Gaussian Blurring**: Applies a `51×51` Gaussian blur kernel over all detected bounding boxes.
-4. **Bundled Offline Models**: Haar XML classifiers are bundled inside [`backend/data/cascades/`](backend/data/cascades/) (`haarcascade_frontalface_default.xml` and `haarcascade_russian_plate_number.xml`), ensuring reliable offline execution across Windows and Linux.
-5. **Headless Linux Compatibility**: Pinned `opencv-python-headless>=4.8.0,<5.0.0` in [`requirements.txt`](requirements.txt) with dual-path class resolution (`cv2.CascadeClassifier` / `cv2.objdetect.CascadeClassifier`) to ensure compatibility in headless cloud runtimes.
+1. **EXIF Normalization & Downscaling**: Rotates smartphone photos upright from EXIF Orientation (`1–8`), caps the longest edge (`MAX_IMAGE_EDGE_PX`, default `1600px`), and strips EXIF GPS/device metadata upon re-encoding.
+2. **ONNX + Haar Detection**: Runs bundled MIT-licensed **YuNet** (`face_detection_yunet_2023mar.onnx`) for faces and **YOLOv9-T** (`yolo-v9-t-384-license-plates-end2end.onnx` via `onnxruntime` CPUExecutionProvider) for license plates, supplemented by bundled Haar cascades (`backend/data/cascades/`).
+3. **Padded Heavy Gaussian Blurring**: Expands detected boxes by `12%` margin (min 4 px) and applies a `51×51` Gaussian blur kernel.
+4. **Fail-Closed Policy**: Under `PRIVACY_FAIL_CLOSED=1` (default), detector initialization failures abort with HTTP `503` instead of forwarding unredacted photos to external VLMs.
+5. **Model Attribution**: See [`backend/data/models/ATTRIBUTION.md`](backend/data/models/ATTRIBUTION.md) for upstream ONNX model licenses.
 
 ---
 
@@ -211,8 +228,11 @@ All 133 tests mock external HTTP requests, requiring zero network bandwidth and 
 |---|---|
 | [`backend/main.py`](backend/main.py) | FastAPI application entry point, complaint compiler, evidence & OAuth routes |
 | [`backend/gmail_draft.py`](backend/gmail_draft.py) | Google OAuth 2.0 flow, session management, MIME draft construction |
-| [`backend/privacy.py`](backend/privacy.py) | OpenCV Haar cascade face & plate detection and Gaussian blur |
-| [`backend/data/cascades/`](backend/data/cascades/) | Bundled Haar cascade XML models for offline face & plate detection |
+| [`backend/privacy.py`](backend/privacy.py) | EXIF normalization, downscaling, ONNX + Haar PII detection, fail-closed padded blur |
+| [`backend/rate_limiter.py`](backend/rate_limiter.py) | Thread-safe sliding-window per-IP rate limiter |
+| [`backend/storage.py`](backend/storage.py) | SQLite WAL persistence manager for reports, OAuth sessions, and geocode cache |
+| [`backend/data/cascades/`](backend/data/cascades/) | Bundled Haar cascade XML fallback models |
+| [`backend/data/models/`](backend/data/models/) | Bundled MIT-licensed ONNX models (YuNet face + YOLOv9-T plate) & `ATTRIBUTION.md` |
 | [`backend/vlm_router.py`](backend/vlm_router.py) | Multi-provider VLM routing, fallbacks, retries, and timeouts |
 | [`backend/vlm_config.py`](backend/vlm_config.py) | Provider registry loader and configuration parser |
 | [`backend/vlm_providers.json`](backend/vlm_providers.json) | Priority-ordered VLM provider and model definitions |
@@ -226,14 +246,17 @@ All 133 tests mock external HTTP requests, requiring zero network bandwidth and 
 | [`backend/data/municipal/`](backend/data/municipal/) | Municipal contacts and spatial boundary GeoJSON datasets |
 | [`frontend/index.html`](frontend/index.html) | Modern citizen interface (map location, photo capture, 1-click Gmail dispatch) |
 | [`frontend/privacy.html`](frontend/privacy.html) | Public privacy policy complying with Google API User Data Policy |
-| [`frontend/app.js`](frontend/app.js) | Frontend application logic, geolocation, API integration |
+| [`frontend/app.js`](frontend/app.js) | Extracted frontend application logic, client-side size validation, `AbortController` timeout |
+| [`frontend/styles.css`](frontend/styles.css) | Extracted custom frontend styles |
 | [`scripts/gis/`](scripts/gis/) | Offline spatial dataset acquisition scripts (OSM & DataMeet) |
-| [`tests/`](tests/) | Pytest automated test suite (133 tests) |
+| [`tests/`](tests/) | Automated pytest suite & [`TEST_PLAN.md`](tests/TEST_PLAN.md) |
+| [`LICENSE`](LICENSE) | MIT License (code) with third-party data/model carve-outs |
 
 ---
 
-## Known Limitations & Architecture Notes
+## License & Third-Party Attribution
 
-- **In-Memory State**: Temporary evidence images, circuit breakers, and OAuth CSRF tokens are process-local. For horizontal multi-worker scaling, back the session and evidence stores with Redis or an object store.
-- **Gmail Draft vs Auto-Send**: The Gmail API creates a preloaded draft in the citizen's account; the user reviews and clicks **Send** inside Gmail. The application never sends emails autonomously on behalf of the user.
-- **Geographic Precision**: Points outside the 30 granular boundary polygons seamlessly route to the respective State Directorate of Urban Local Bodies (Tier 3) or Central Grievance cell (Tier 4).
+* **Source Code**: Licensed under the [MIT License](LICENSE).
+* **DataMeet Municipal Spatial Data** (`scripts/gis/vendor/datameet/`): **CC BY 4.0** ([ATTRIBUTION.md](scripts/gis/vendor/datameet/ATTRIBUTION.md)).
+* **OpenStreetMap / Overpass Boundaries** (`backend/data/municipal/`): **ODbL 1.0**.
+* **ONNX Privacy Models** (`backend/data/models/`): **MIT License** ([ATTRIBUTION.md](backend/data/models/ATTRIBUTION.md)).

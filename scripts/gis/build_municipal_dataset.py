@@ -1444,9 +1444,13 @@ def run_pipeline(
     manifest_out_path = output_dir / "manifest.json"
     total_with_poly = sum(1 for r in review_rows if r["has_polygon"])
     total_missing = len(review_rows) - total_with_poly
+    try:
+        manifest_input_file = input_path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+    except ValueError:
+        manifest_input_file = input_path.name
     manifest_payload = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "input_file": str(input_path),
+        "input_file": manifest_input_file,
         "summary": {
             "total_corporations": len(corporations_json),
             "valid_polygons_extracted": total_with_poly,

@@ -1,6 +1,6 @@
 {
   "generated_at": "2026-10-28T08:43:49Z",
-  "input_file": "C:\\Users\\Anubhav Gupta\\Documents\\DSA project\\scripts\\gis\\input\\countrywide_municipal_corporation_directory.txt",
+  "input_file": "scripts/gis/input/countrywide_municipal_corporation_directory.txt",
   "summary": {
     "total_corporations": 30,
     "valid_polygons_extracted": 30,

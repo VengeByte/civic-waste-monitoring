@@ -10,12 +10,15 @@ This module provides geographic authority resolution for municipal civic reporti
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import os
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 from shapely.geometry import Point, shape
@@ -23,6 +26,7 @@ from shapely.geometry import Point, shape
 from backend.env_loader import load_env_file
 from backend.municipal_directory import get_municipal_directory
 from backend.state_authority_router import get_state_authority_resolver
+from backend.storage import SQLiteConnectionManager, resolve_state_db_path
 
 # Configure logger
 logger = logging.getLogger("backend.authority_router")
@@ -38,9 +42,137 @@ DEFAULT_GEOJSON_PATH = Path(__file__).resolve().parent / "data" / "ward_director
 NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 NOMINATIM_USER_AGENT = "GarbageCivicMonitor/2.0"
 NOMINATIM_TIMEOUT_SECONDS = 5.0
+DEFAULT_NOMINATIM_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+DEFAULT_NOMINATIM_MIN_INTERVAL_SECONDS = 1.0
 
-# Central fallback authority when report coordinates fall outside all covered municipalities
-CENTRAL_GRIEVANCE_EMAIL_DEFAULT = "grievance.central@chd.nic.in"
+
+def _nominatim_cache_ttl() -> float:
+    raw = os.getenv("NOMINATIM_CACHE_TTL_SECONDS", "").strip()
+    if not raw:
+        return float(DEFAULT_NOMINATIM_CACHE_TTL_SECONDS)
+    try:
+        return max(60.0, float(raw))
+    except ValueError:
+        return float(DEFAULT_NOMINATIM_CACHE_TTL_SECONDS)
+
+
+def _nominatim_min_interval() -> float:
+    raw = os.getenv("NOMINATIM_MIN_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_NOMINATIM_MIN_INTERVAL_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_NOMINATIM_MIN_INTERVAL_SECONDS
+
+
+class NominatimCache:
+    """SQLite-backed spatial reverse-geocode cache keyed on ~11m coordinate grid."""
+
+    def __init__(
+        self,
+        db_path: Optional[Path | str] = ":memory:",
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._mem: dict[str, tuple[str, dict[str, Any], float]] = {}
+        self._db = SQLiteConnectionManager(resolve_state_db_path(db_path))
+
+    @staticmethod
+    def make_key(lat: float, lon: float) -> str:
+        return f"{round(float(lat), 4):.4f},{round(float(lon), 4):.4f}"
+
+    def get(self, lat: float, lon: float) -> Optional[tuple[str, dict[str, Any]]]:
+        key = self.make_key(lat, lon)
+        now = self._clock()
+        with self._lock:
+            entry = self._mem.get(key)
+            if entry is not None:
+                display_name, addr_dict, expires_at = entry
+                if expires_at > now:
+                    return display_name, dict(addr_dict)
+                del self._mem[key]
+
+            conn = self._db.connect()
+            try:
+                row = conn.execute(
+                    "SELECT display_name, address_json, expires_at FROM nominatim_cache WHERE cache_key = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if float(row["expires_at"]) <= now:
+                    conn.execute("DELETE FROM nominatim_cache WHERE cache_key = ?", (key,))
+                    conn.commit()
+                    return None
+                addr_dict = json.loads(row["address_json"])
+                self._mem[key] = (row["display_name"], addr_dict, float(row["expires_at"]))
+                return row["display_name"], dict(addr_dict)
+            finally:
+                self._db.close_if_owned(conn)
+
+    def put(
+        self,
+        lat: float,
+        lon: float,
+        display_name: str,
+        address_dict: dict[str, Any],
+        ttl_seconds: Optional[float] = None,
+    ) -> None:
+        key = self.make_key(lat, lon)
+        ttl = ttl_seconds if ttl_seconds is not None else _nominatim_cache_ttl()
+        expires_at = self._clock() + max(60.0, float(ttl))
+        with self._lock:
+            self._mem[key] = (display_name, dict(address_dict), expires_at)
+            conn = self._db.connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO nominatim_cache (cache_key, display_name, address_json, expires_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (key, display_name, json.dumps(address_dict), expires_at),
+                )
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._mem.clear()
+            conn = self._db.connect()
+            try:
+                conn.execute("DELETE FROM nominatim_cache")
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
+
+
+NOMINATIM_CACHE = NominatimCache(db_path=resolve_state_db_path())
+_nominatim_rate_lock: Optional[asyncio.Lock] = None
+_last_nominatim_request_at: float = 0.0
+
+
+async def _wait_nominatim_rate_limit(min_interval: Optional[float] = None) -> None:
+    """Enforce >= min_interval seconds between uncached live Nominatim requests."""
+    global _nominatim_rate_lock, _last_nominatim_request_at
+    interval = _nominatim_min_interval() if min_interval is None else max(0.0, float(min_interval))
+    if interval <= 0.0:
+        return
+    if _nominatim_rate_lock is None:
+        _nominatim_rate_lock = asyncio.Lock()
+    async with _nominatim_rate_lock:
+        now = time.monotonic()
+        elapsed = now - _last_nominatim_request_at
+        if _last_nominatim_request_at > 0.0 and elapsed < interval:
+            await asyncio.sleep(interval - elapsed)
+        _last_nominatim_request_at = time.monotonic()
+
+# Central fallback authority when report coordinates fall outside all covered municipalities.
+# Kept neutral (empty) by default unless the deployment sets CENTRAL_GRIEVANCE_EMAIL.
+CENTRAL_GRIEVANCE_EMAIL_DEFAULT = ""
+CENTRAL_GRIEVANCE_PORTAL = "https://pgportal.gov.in"
 
 
 def central_grievance_email() -> str:
@@ -53,9 +185,10 @@ CENTRAL_FALLBACK_AUTHORITY: dict[str, Any] = {
     "municipality_name": "Municipal Grievance Cell (Central)",
     "ward_number": "Unmapped",
     "ward_name": "Central Grievance Zone",
-    "sanitary_inspector_email": "grievance.central@chd.nic.in",
+    "sanitary_inspector_email": "",
     "moh_email": "",
     "commissioner_email": "",
+    "website": CENTRAL_GRIEVANCE_PORTAL,
     "helpline": "",
     "ward_matched": False,
 }
@@ -114,34 +247,41 @@ async def lookup_address_details(
     lon: float,
     client: Optional[httpx.AsyncClient] = None,
     timeout: float = NOMINATIM_TIMEOUT_SECONDS,
+    use_cache: bool = True,
+    min_interval: Optional[float] = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Asynchronously query OpenStreetMap Nominatim for reverse geocoded address and detailed metadata.
-
-    Args:
-        lat: Latitude of location.
-        lon: Longitude of location.
-        client: Optional httpx.AsyncClient.
-        timeout: Network timeout in seconds (default: 5.0s).
-
-    Returns:
-        tuple[display_address, address_details_dict]
+    Uses a spatial grid cache (~11m) and enforces rate spacing on live requests.
     """
+    if use_cache:
+        cached = NOMINATIM_CACHE.get(lat, lon)
+        if cached is not None:
+            return cached
+
     fallback_address = f"Lat: {lat:.6f}, Lon: {lon:.6f}"
     url = f"{NOMINATIM_REVERSE_URL}?format=json&lat={lat}&lon={lon}&zoom=18&addressdetails=1"
-    headers = {"User-Agent": NOMINATIM_USER_AGENT}
+    user_agent = os.getenv("NOMINATIM_USER_AGENT", NOMINATIM_USER_AGENT).strip() or NOMINATIM_USER_AGENT
+    headers = {"User-Agent": user_agent}
 
     owns_client = client is None
     http_client = client or httpx.AsyncClient(timeout=timeout)
 
     try:
+        # Respect OSM Nominatim rate policy for live network calls (skip artificial sleep on injected test clients unless requested).
+        if owns_client or min_interval is not None:
+            await _wait_nominatim_rate_limit(min_interval=min_interval)
+
         response = await http_client.get(url, headers=headers)
         if response.status_code == 200:
             data = response.json()
             display_name = data.get("display_name")
             addr_dict = data.get("address", {}) if isinstance(data.get("address"), dict) else {}
             if display_name and isinstance(display_name, str):
-                return display_name.strip(), addr_dict
+                cleaned = display_name.strip()
+                if use_cache:
+                    NOMINATIM_CACHE.put(lat, lon, cleaned, addr_dict)
+                return cleaned, addr_dict
             return fallback_address, addr_dict
         else:
             logger.warning(
@@ -171,6 +311,9 @@ async def lookup_address(
     return address
 
 
+_ORIG_LOOKUP_ADDRESS = lookup_address
+
+
 async def resolve_authority(
     lat: float,
     lon: float,
@@ -195,8 +338,14 @@ async def resolve_authority(
     Returns:
         dict: Complete municipal authority details and resolved street address.
     """
-    # 1. Reverse address lookup with 5.0s timeout and coordinate fallback
-    resolved_address = await lookup_address(lat=lat, lon=lon, client=client)
+    # 1. Reverse address lookup with 5.0s timeout and coordinate fallback.
+    # Honor mocked `lookup_address` if patched in tests; otherwise fetch both
+    # display_name and structured address_dict in a single Nominatim request.
+    if lookup_address is not _ORIG_LOOKUP_ADDRESS:
+        resolved_address = await lookup_address(lat=lat, lon=lon, client=client)
+        address_dict: dict[str, Any] = {}
+    else:
+        resolved_address, address_dict = await lookup_address_details(lat=lat, lon=lon, client=client)
 
     # 2. Point-in-polygon evaluation using Shapely (lon first as per GeoJSON specification)
     point = Point(float(lon), float(lat))
@@ -228,6 +377,8 @@ async def resolve_authority(
             "ward_matched": True,
             "municipal_matched": False,
             "match_type": "ward",
+            "routing_tier": 1,
+            "needs_manual_review": False,
             "boundary_quality": "ward",
             "confidence": "high",
             "latitude": float(lat),
@@ -259,6 +410,7 @@ async def resolve_authority(
     state_match = state_resolver.resolve(
         lat=lat,
         lon=lon,
+        address_dict=address_dict,
         resolved_address=resolved_address,
     )
     if state_match is not None:
@@ -284,6 +436,8 @@ async def resolve_authority(
         "ward_matched": False,
         "municipal_matched": False,
         "match_type": "central_fallback",
+        "routing_tier": 4,
+        "needs_manual_review": True,
         "boundary_quality": "fallback",
         "confidence": "low",
         "latitude": float(lat),

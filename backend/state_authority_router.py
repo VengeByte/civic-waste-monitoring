@@ -510,6 +510,7 @@ class StateAuthorityResolver:
     def __init__(self, contacts_path: Path = DATA_FILE) -> None:
         self.contacts_path = contacts_path
         self._raw_records: list[dict[str, str]] = []
+        self._gov_emails_by_state: dict[str, list[str]] = {}
         self._load_records()
 
     def _load_records(self) -> None:
@@ -522,9 +523,26 @@ class StateAuthorityResolver:
                 reader = csv.DictReader(f)
                 for row in reader:
                     self._raw_records.append(row)
+                    state_name = (row.get("State") or "").strip().lower()
+                    email_addr = (row.get("Email") or "").strip()
+                    is_gov = (row.get("Is_Gov_Domain") or "").strip().lower() == "true"
+                    if state_name and is_gov and "@" in email_addr:
+                        bucket = self._gov_emails_by_state.setdefault(state_name, [])
+                        if email_addr not in bucket:
+                            bucket.append(email_addr)
             logger.info("Loaded %d raw contacts from %s", len(self._raw_records), self.contacts_path.name)
         except Exception as exc:
             logger.error("Failed to read scraped contacts: %s", exc)
+
+    def _supplement_gov_cc(self, state_name: str, primary: str, existing_cc: list[str]) -> list[str]:
+        """Supplement state CC contacts with verified gov/nic CSV emails if slots remain."""
+        merged = list(existing_cc)
+        for addr in self._gov_emails_by_state.get(state_name.strip().lower(), []):
+            if len(merged) >= 2:
+                break
+            if addr != primary and addr not in merged:
+                merged.append(addr)
+        return merged
 
     def resolve(
         self,
@@ -580,6 +598,8 @@ class StateAuthorityResolver:
                             "ward_matched": False,
                             "municipal_matched": True,
                             "match_type": "state_city_directory",
+                            "routing_tier": 3,
+                            "needs_manual_review": False,
                             "boundary_quality": f"city_directory ({entry['name']})",
                             "confidence": "medium",
                             "latitude": float(lat),
@@ -598,19 +618,26 @@ class StateAuthorityResolver:
 
             if matched_state_key:
                 nodal = STATE_NODAL_DIRECTORIES[matched_state_key]
+                cc_emails = self._supplement_gov_cc(
+                    matched_state_key,
+                    nodal["primary_email"],
+                    nodal["cc_emails"],
+                )
                 logger.info("Matched state-level urban directorate: %s", nodal["name"])
                 return {
                     "municipality_name": nodal["name"],
                     "ward_number": "N/A",
                     "ward_name": f"{city.title() if city else 'General'}, {matched_state_key}",
                     "sanitary_inspector_email": nodal["primary_email"],
-                    "moh_email": nodal["cc_emails"][0] if nodal["cc_emails"] else "",
-                    "commissioner_email": nodal["cc_emails"][1] if len(nodal["cc_emails"]) > 1 else "",
+                    "moh_email": cc_emails[0] if cc_emails else "",
+                    "commissioner_email": cc_emails[1] if len(cc_emails) > 1 else "",
                     "website": nodal["website"],
                     "helpline": nodal["helpline"],
                     "ward_matched": False,
                     "municipal_matched": True,
                     "match_type": "state_directorate",
+                    "routing_tier": 3,
+                    "needs_manual_review": False,
                     "boundary_quality": f"state_directory ({matched_state_key})",
                     "confidence": "medium",
                     "latitude": float(lat),
@@ -640,6 +667,8 @@ class StateAuthorityResolver:
                             "ward_matched": False,
                             "municipal_matched": True,
                             "match_type": "state_directorate",
+                            "routing_tier": 3,
+                            "needs_manual_review": True,
                             "boundary_quality": f"gps_bounds_estimate ({st})",
                             "confidence": "low",
                             "latitude": float(lat),

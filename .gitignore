@@ -9,6 +9,7 @@ tests/output_*.jpg
 
 # Offline GIS acquisition cache and interim outputs
 .cache/
+.data/
 scripts/gis/output/
 
 # Raw DataMeet archive; only vendor/datameet/ is tracked

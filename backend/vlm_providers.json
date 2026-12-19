@@ -1,5 +1,5 @@
 {
-  "_comment": "Ordered VLM fallback registry. API keys are resolved from the named environment variables and must never be placed here. Groq is intentionally absent: as of 2026-10 its catalog contains no vision-capable model.",
+  "_comment": "Ordered VLM fallback registry. API keys are resolved from the named environment variables and must never be placed here.",
   "providers": [
     {
       "name": "Google Gemini",
@@ -8,9 +8,24 @@
       "timeout_seconds": 30,
       "max_retries": 1,
       "models": [
-        { "id": "gemini-3.6-flash", "json_mode": true },
-        { "id": "gemini-3.5-flash", "json_mode": true },
+        {
+          "id": "gemini-4-hydrogen",
+          "json_mode": true,
+          "reasoning_effort": "low",
+          "max_tokens": 4096
+        },
+        { "id": "gemini-3.8-flash", "json_mode": true },
         { "id": "gemini-3.5-flash-lite", "json_mode": true }
+      ]
+    },
+    {
+      "name": "Groq",
+      "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+      "api_key_env": "GROQ_API_KEY",
+      "timeout_seconds": 15,
+      "max_retries": 1,
+      "models": [
+        { "id": "qwen/qwen3.8-27b", "json_mode": true }
       ]
     },
     {
@@ -25,7 +40,8 @@
       },
       "models": [
         { "id": "nvidia/nemotron-3.5-super-vl:free", "json_mode": true },
-        { "id": "dots-studio/dots-3-note-preview:free", "json_mode": true }
+        { "id": "google/gemma-4-31b-it:free", "json_mode": true },
+        { "id": "openrouter/free", "json_mode": true }
       ]
     }
   ]

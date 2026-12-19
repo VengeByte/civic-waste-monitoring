@@ -77,8 +77,8 @@ def valid_payload(severity: str = "medium") -> dict:
 
 class TestVLMConfigAndSchema(unittest.TestCase):
     def test_default_providers_configuration(self):
-        """Verify the two configured providers, model order, and env-var-only keys."""
-        self.assertEqual(len(DEFAULT_PROVIDERS), 2)
+        """Verify the three configured providers, model order, and env-var-only keys."""
+        self.assertEqual(len(DEFAULT_PROVIDERS), 3)
 
         gemini = DEFAULT_PROVIDERS[0]
         self.assertEqual(gemini.name, "Google Gemini")
@@ -87,19 +87,28 @@ class TestVLMConfigAndSchema(unittest.TestCase):
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         )
         self.assertEqual(gemini.api_key_env, "GEMINI_API_KEY")
-        self.assertEqual(gemini.model_ids[0], "gemini-3.6-flash")
+        self.assertEqual(gemini.model_ids[0], "gemini-4-hydrogen")
+        self.assertEqual(gemini.models[0].reasoning_effort, "low")
+        self.assertEqual(gemini.models[0].max_tokens, 4096)
+        self.assertIn("gemini-3.8-flash", gemini.model_ids)
         self.assertGreaterEqual(len(gemini.model_ids), 2)
         self.assertGreaterEqual(gemini.max_retries, 1)
 
-        openrouter = DEFAULT_PROVIDERS[1]
+        groq = DEFAULT_PROVIDERS[1]
+        self.assertEqual(groq.name, "Groq")
+        self.assertEqual(groq.endpoint, "https://api.groq.com/openai/v1/chat/completions")
+        self.assertEqual(groq.api_key_env, "GROQ_API_KEY")
+        self.assertEqual(groq.model_ids[0], "qwen/qwen3.8-27b")
+
+        openrouter = DEFAULT_PROVIDERS[2]
         self.assertEqual(openrouter.name, "OpenRouter")
         self.assertEqual(openrouter.api_key_env, "OPENROUTER_API_KEY")
         self.assertEqual(
             openrouter.model_ids[0], "nvidia/nemotron-3.5-super-vl:free"
         )
+        self.assertIn("google/gemma-4-31b-it:free", openrouter.model_ids)
+        self.assertIn("openrouter/free", openrouter.model_ids)
 
-        # Groq currently has no vision model in its catalog, so it must be absent.
-        self.assertFalse(any("groq" in provider.name.lower() for provider in DEFAULT_PROVIDERS))
         for provider in DEFAULT_PROVIDERS:
             self.assertTrue(provider.api_key_env.isupper())
             self.assertNotIn("sk-", provider.api_key_env)
@@ -471,6 +480,77 @@ class TestVLMFallbackExecution(unittest.TestCase):
                         self.sample_bytes, providers=(provider,), client=client
                     )
             self.assertIn("missing API key", str(context.exception))
+
+        asyncio.run(_run())
+
+    def test_payload_optional_reasoning_effort_and_max_tokens(self):
+        """Payload only includes reasoning_effort when configured."""
+        default_payload = build_chat_completion_payload(
+            self.sample_bytes, "gemini-3.8-flash"
+        )
+        self.assertEqual(default_payload["max_tokens"], 1500)
+        self.assertNotIn("reasoning_effort", default_payload)
+
+        tuned_payload = build_chat_completion_payload(
+            self.sample_bytes,
+            "gemini-4-hydrogen",
+            max_tokens=4096,
+            reasoning_effort="low",
+        )
+        self.assertEqual(tuned_payload["max_tokens"], 4096)
+        self.assertEqual(tuned_payload["reasoning_effort"], "low")
+
+    def test_schema_validation_strips_think_blocks(self):
+        """Reasoning <think>...</think> wrappers before JSON are stripped cleanly."""
+        raw = (
+            "<think>Let me inspect the garbage pile carefully.</think>\n"
+            "```json\n"
+            '{"garbage_detected": true, "confidence": 0.91, "waste_types": ["plastic"], '
+            '"severity": "medium", "official_complaint_description": "Waste pile on sidewalk."}\n'
+            "```"
+        )
+        parsed = extract_and_validate_json(raw)
+        self.assertTrue(parsed["garbage_detected"])
+        self.assertEqual(parsed["waste_types"], ["plastic"])
+
+    def test_bad_request_retry_drops_reasoning_effort_and_json_mode(self):
+        """HTTP 400 retry strips both response_format and reasoning_effort."""
+        provider = VLMProviderConfig(
+            name="ReasoningProvider",
+            endpoint="https://reasoning.test/v1/chat/completions",
+            api_key_env="REASONING_TEST_KEY",
+            models=(
+                VLMModelConfig(
+                    id="gemini-4-hydrogen",
+                    json_mode=True,
+                    reasoning_effort="low",
+                    max_tokens=4096,
+                ),
+            ),
+            timeout_seconds=10.0,
+            max_retries=1,
+        )
+        seen_payloads = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen_payloads.append(body)
+            if len(seen_payloads) == 1:
+                return httpx.Response(400, json={"error": "unsupported reasoning_effort"})
+            return httpx.Response(200, json=valid_payload())
+
+        async def _run():
+            with patch.dict(os.environ, {"REASONING_TEST_KEY": "fake"}):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    result = await analyze_with_vlm(
+                        self.sample_bytes, providers=(provider,), client=client
+                    )
+            self.assertEqual(result.provider, "ReasoningProvider")
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertEqual(seen_payloads[0]["reasoning_effort"], "low")
+            self.assertIn("response_format", seen_payloads[0])
+            self.assertNotIn("reasoning_effort", seen_payloads[1])
+            self.assertNotIn("response_format", seen_payloads[1])
 
         asyncio.run(_run())
 

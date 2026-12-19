@@ -92,7 +92,8 @@ def test_uncovered_city_uses_central_fallback():
     result = asyncio.run(_run())
     assert result["match_type"] == "central_fallback"
     assert result["municipality_name"] == "Municipal Grievance Cell (Central)"
-    assert result["sanitary_inspector_email"] == "grievance.central@chd.nic.in"
+    assert result["sanitary_inspector_email"] == ""
+    assert result["website"] == "https://pgportal.gov.in"
 
 
 def test_municipal_complaint_uses_commissioner_not_ward():

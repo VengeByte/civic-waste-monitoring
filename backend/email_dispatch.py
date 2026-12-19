@@ -160,7 +160,8 @@ def build_email_message(
 
     message = EmailMessage()
     message["From"] = sender
-    message["To"] = to
+    if to:
+        message["To"] = to
     if cc:
         message["Cc"] = ", ".join(cc)
     message["Subject"] = subject

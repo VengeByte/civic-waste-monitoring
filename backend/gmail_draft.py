@@ -25,12 +25,14 @@ import threading
 import time
 from dataclasses import dataclass
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, urlencode
 
 import httpx
 
 from backend.env_loader import load_env_file
+from backend.storage import SQLiteConnectionManager, resolve_state_db_path
 
 logger = logging.getLogger("backend.gmail_draft")
 
@@ -291,11 +293,37 @@ def build_draft_url(email: str, draft_id: str = "", message_id: str = "") -> str
 
 
 class GoogleSessionStore:
-    """In-memory OAuth sessions keyed by an HttpOnly browser cookie."""
+    """SQLite-backed OAuth sessions keyed by an HttpOnly browser cookie."""
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: Optional[Path | str] = ":memory:") -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, GoogleSession] = {}
+        self._db = SQLiteConnectionManager(resolve_state_db_path(db_path))
+        self._hydrate_from_db()
+
+    def _hydrate_from_db(self) -> None:
+        now = time.time()
+        conn = self._db.connect()
+        try:
+            conn.execute(
+                "DELETE FROM gmail_sessions WHERE ? - updated_at > ?",
+                (now, SESSION_TTL_SECONDS),
+            )
+            conn.commit()
+            rows = conn.execute("SELECT * FROM gmail_sessions").fetchall()
+            for row in rows:
+                session = GoogleSession(
+                    session_id=row["session_id"],
+                    access_token=row["access_token"],
+                    refresh_token=row["refresh_token"],
+                    expires_at=float(row["expires_at"]),
+                    email=row["email"],
+                    scope=row["scope"],
+                    updated_at=float(row["updated_at"]),
+                )
+                self._sessions[session.session_id] = session
+        finally:
+            self._db.close_if_owned(conn)
 
     def create(self, token_data: dict[str, Any], email: str) -> GoogleSession:
         now = time.time()
@@ -310,6 +338,27 @@ class GoogleSessionStore:
         )
         with self._lock:
             self._purge_locked(now)
+            conn = self._db.connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO gmail_sessions (
+                        session_id, access_token, refresh_token, expires_at, email, scope, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session.session_id,
+                        session.access_token,
+                        session.refresh_token,
+                        session.expires_at,
+                        session.email,
+                        session.scope,
+                        session.updated_at,
+                    ),
+                )
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
             self._sessions[session.session_id] = session
         return session
 
@@ -321,9 +370,29 @@ class GoogleSessionStore:
             self._purge_locked(now)
             session = self._sessions.get(session_id)
             if session is None:
+                conn = self._db.connect()
+                try:
+                    row = conn.execute(
+                        "SELECT * FROM gmail_sessions WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                finally:
+                    self._db.close_if_owned(conn)
+                if row is not None:
+                    session = GoogleSession(
+                        session_id=row["session_id"],
+                        access_token=row["access_token"],
+                        refresh_token=row["refresh_token"],
+                        expires_at=float(row["expires_at"]),
+                        email=row["email"],
+                        scope=row["scope"],
+                        updated_at=float(row["updated_at"]),
+                    )
+                    self._sessions[session_id] = session
+            if session is None:
                 return None
             if now - session.updated_at > SESSION_TTL_SECONDS:
-                del self._sessions[session_id]
+                self._delete_locked(session_id)
                 return None
             return session
 
@@ -337,16 +406,50 @@ class GoogleSessionStore:
                 session.refresh_token = str(token_data["refresh_token"])
             session.expires_at = _token_expiry(token_data)
             session.updated_at = time.time()
+            conn = self._db.connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE gmail_sessions
+                    SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (
+                        session.access_token,
+                        session.refresh_token,
+                        session.expires_at,
+                        session.updated_at,
+                        session_id,
+                    ),
+                )
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
             return session
 
     def delete(self, session_id: str) -> None:
         with self._lock:
-            self._sessions.pop(session_id, None)
+            self._delete_locked(session_id)
+
+    def _delete_locked(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+        conn = self._db.connect()
+        try:
+            conn.execute("DELETE FROM gmail_sessions WHERE session_id = ?", (session_id,))
+            conn.commit()
+        finally:
+            self._db.close_if_owned(conn)
 
     def clear(self) -> None:
         """Clear all sessions. Intended for tests."""
         with self._lock:
             self._sessions.clear()
+            conn = self._db.connect()
+            try:
+                conn.execute("DELETE FROM gmail_sessions")
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
 
     def _purge_locked(self, now: float) -> None:
         expired = [
@@ -355,15 +458,25 @@ class GoogleSessionStore:
             if now - session.updated_at > SESSION_TTL_SECONDS
         ]
         for sid in expired:
-            del self._sessions[sid]
+            self._sessions.pop(sid, None)
+        conn = self._db.connect()
+        try:
+            conn.execute(
+                "DELETE FROM gmail_sessions WHERE ? - updated_at > ?",
+                (now, SESSION_TTL_SECONDS),
+            )
+            conn.commit()
+        finally:
+            self._db.close_if_owned(conn)
 
 
 class OAuthStateStore:
-    """Short-lived CSRF state values for the OAuth redirect."""
+    """Short-lived SQLite-backed CSRF state values for the OAuth redirect."""
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: Optional[Path | str] = ":memory:") -> None:
         self._lock = threading.Lock()
         self._states: dict[str, PendingAuth] = {}
+        self._db = SQLiteConnectionManager(resolve_state_db_path(db_path))
 
     def create(
         self,
@@ -376,15 +489,28 @@ class OAuthStateStore:
             report_id = ""
         state = secrets.token_urlsafe(24)
         now = time.time()
+        pending = PendingAuth(
+            state=state,
+            report_id=report_id,
+            redirect_uri=redirect_uri,
+            created_at=now,
+            popup=popup,
+        )
         with self._lock:
             self._purge_locked(now)
-            self._states[state] = PendingAuth(
-                state=state,
-                report_id=report_id,
-                redirect_uri=redirect_uri,
-                created_at=now,
-                popup=popup,
-            )
+            conn = self._db.connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO oauth_states (state, report_id, redirect_uri, created_at, popup)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (state, report_id, redirect_uri, now, int(bool(popup))),
+                )
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
+            self._states[state] = pending
         return state
 
     def consume(self, state: Optional[str]) -> Optional[PendingAuth]:
@@ -393,6 +519,25 @@ class OAuthStateStore:
         now = time.time()
         with self._lock:
             pending = self._states.pop(state, None)
+            conn = self._db.connect()
+            try:
+                if pending is None:
+                    row = conn.execute(
+                        "SELECT * FROM oauth_states WHERE state = ?",
+                        (state,),
+                    ).fetchone()
+                    if row is not None:
+                        pending = PendingAuth(
+                            state=row["state"],
+                            report_id=row["report_id"],
+                            redirect_uri=row["redirect_uri"],
+                            created_at=float(row["created_at"]),
+                            popup=bool(row["popup"]),
+                        )
+                conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
             if pending is None:
                 return None
             if now - pending.created_at > OAUTH_STATE_TTL_SECONDS:
@@ -403,6 +548,12 @@ class OAuthStateStore:
         """Clear pending OAuth states. Intended for tests."""
         with self._lock:
             self._states.clear()
+            conn = self._db.connect()
+            try:
+                conn.execute("DELETE FROM oauth_states")
+                conn.commit()
+            finally:
+                self._db.close_if_owned(conn)
 
     def _purge_locked(self, now: float) -> None:
         expired = [
@@ -412,7 +563,16 @@ class OAuthStateStore:
         ]
         for state in expired:
             del self._states[state]
+        conn = self._db.connect()
+        try:
+            conn.execute(
+                "DELETE FROM oauth_states WHERE ? - created_at > ?",
+                (now, OAUTH_STATE_TTL_SECONDS),
+            )
+            conn.commit()
+        finally:
+            self._db.close_if_owned(conn)
 
 
-GMAIL_SESSIONS = GoogleSessionStore()
-GMAIL_STATES = OAuthStateStore()
+GMAIL_SESSIONS = GoogleSessionStore(db_path=resolve_state_db_path())
+GMAIL_STATES = OAuthStateStore(db_path=resolve_state_db_path())

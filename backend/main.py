@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import logging
+import math
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,12 +50,14 @@ from backend.gmail_draft import (
     build_draft_url,
     build_raw_message,
     create_gmail_draft,
+    ensure_active_session,
     exchange_code,
     fetch_userinfo,
     refresh_access_token,
 )
-from backend.privacy import blur_pii_in_image
+from backend.privacy import PrivacyAnonymizationError, blur_pii_in_image
 from backend.provider_check import check_all
+from backend.rate_limiter import RATE_LIMITER, enforce_rate_limit, env_positive_int
 from backend.vlm_config import DEFAULT_PROVIDERS, configured_api_key_count
 from backend.vlm_metrics import VLM_METRICS
 from backend.vlm_router import analyze_with_vlm
@@ -93,9 +99,10 @@ async def _validate_providers_on_startup() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     try:
-        from backend.privacy import load_cascades
+        from backend.privacy import load_cascades, load_onnx_detectors
         from backend.authority_router import load_ward_directory
         load_cascades()
+        load_onnx_detectors()
         load_ward_directory()
     except Exception as exc:
         logger.warning("Could not pre-warm local models on startup: %s", exc)
@@ -104,26 +111,151 @@ async def lifespan(_: FastAPI):
 
 
 # Initialize FastAPI application
+APP_VERSION = "2.1.0"
+
 app = FastAPI(
     title="Civic Garbage Disposal & Sanitation Monitor API",
     description="Automated Civic Waste Detection, PII Anonymization, and Municipal Handoff Engine",
-    version="2.0.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
+
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
+
+
+def get_cors_allowed_origins() -> list[str]:
+    """
+    Resolve explicit CORS origins; never emit '*' alongside allow_credentials=True.
+    """
+    raw = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
+    origins: list[str] = []
+    if raw:
+        origins.extend(
+            origin.strip().rstrip("/")
+            for origin in raw.split(",")
+            if origin.strip() and origin.strip() != "*"
+        )
+    else:
+        origins.extend(DEFAULT_CORS_ORIGINS)
+
+    public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if public_base and public_base != "*" and public_base not in origins:
+        origins.append(public_base)
+
+    return origins
+
 
 # Configure Cross-Origin Resource Sharing (CORS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_cors_allowed_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-# Server-side delivery guardrails (the endpoint is unauthenticated in this prototype).
+# Server-side delivery guardrails.
 MAX_SENDS_PER_REPORT = 5
 MAX_EMAIL_BODY_CHARS = 20_000
 MAX_EMAIL_SUBJECT_CHARS = 300
+DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
+UPLOAD_READ_CHUNK_BYTES = 64 * 1024
+OWNER_COOKIE_NAME = "civic_owner"
+
+
+def _resolve_owner_token(request: Request) -> str:
+    """Reuse a valid caller ownership cookie or mint a new 256-bit token."""
+    existing = (request.cookies.get(OWNER_COOKIE_NAME) or "").strip()
+    if len(existing) >= 16:
+        return existing
+    return secrets.token_urlsafe(32)
+
+
+def _require_report_owner(request: Request, record: Any) -> None:
+    """Verify the caller possesses the ownership cookie for a bound report."""
+    expected = getattr(record, "owner_token", None)
+    if not expected:
+        return
+    provided = (request.cookies.get(OWNER_COOKIE_NAME) or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing or invalid report ownership token.",
+        )
+
+
+def get_max_upload_bytes() -> int:
+    """Return the configured maximum photo upload size in bytes."""
+    raw = os.getenv("MAX_UPLOAD_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_UPLOAD_BYTES
+    try:
+        return max(1024, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_UPLOAD_BYTES
+
+
+def _is_supported_image_header(data: bytes) -> bool:
+    """Check magic bytes for common raster image formats before OpenCV decoding."""
+    if len(data) < 12:
+        return False
+    if data.startswith(b"\xff\xd8\xff"):
+        return True  # JPEG
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True  # PNG
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True  # WebP
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True  # GIF
+    if data.startswith(b"BM"):
+        return True  # BMP
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return True  # TIFF
+    return False
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an UploadFile incrementally and abort immediately if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(UPLOAD_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size of {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+
+    raw_bytes = b"".join(chunks)
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    return raw_bytes
+
+
+def _validate_coordinates(lat: float, lon: float) -> None:
+    """Reject NaN/Inf or out-of-range WGS84 latitude/longitude values."""
+    if not (math.isfinite(lat) and -90.0 <= lat <= 90.0):
+        raise HTTPException(
+            status_code=422,
+            detail="Latitude must be a finite number between -90 and 90.",
+        )
+    if not (math.isfinite(lon) and -180.0 <= lon <= 180.0):
+        raise HTTPException(
+            status_code=422,
+            detail="Longitude must be a finite number between -180 and 180.",
+        )
 
 
 class EmailDispatchRequest(BaseModel):
@@ -160,7 +292,7 @@ async def health_check() -> dict[str, Any]:
     return {
         "status": "healthy",
         "service": "civic-garbage-api",
-        "version": "2.1.0",
+        "version": APP_VERSION,
         "vlm_providers": len(DEFAULT_PROVIDERS),
         "vlm_keys_configured": configured_api_key_count(),
     }
@@ -213,7 +345,7 @@ def compile_complaint_letter(
     moh_email = authority.get("moh_email", "").strip()
     comm_email = authority.get("commissioner_email", "").strip()
 
-    to_email = si_email or moh_email or "sanitation-grievance@municipal.gov.in"
+    to_email = si_email or moh_email
     cc_list: list[str] = [e for e in [moh_email, comm_email] if e and e != to_email]
 
     time_str = (
@@ -310,6 +442,7 @@ def compile_complaint_letter(
 @app.post("/api/report", summary="Submit Civic Garbage Report")
 async def report_civic_garbage(
     request: Request,
+    response: Response,
     file: UploadFile = File(..., description="Uploaded photo of reported waste site"),
     lat: float = Form(..., description="Latitude coordinate"),
     lon: float = Form(..., description="Longitude coordinate"),
@@ -325,17 +458,30 @@ async def report_civic_garbage(
     - Step F: Compile formal complaint letter including the evidence URL.
     - Step G: Build the draft used by the Gmail API draft endpoint.
     """
-    # Step A: Read raw bytes & validate non-empty payload
-    raw_bytes = await file.read()
-    if not raw_bytes or len(raw_bytes) == 0:
+    # Step A: Enforce per-IP rate limit, validate coordinates, bounded upload read, and magic bytes
+    enforce_rate_limit(
+        request,
+        scope="report",
+        limit=env_positive_int("RATE_LIMIT_REPORT_MAX", 15),
+        window_seconds=env_positive_int("RATE_LIMIT_WINDOW_SECONDS", 60),
+    )
+    _validate_coordinates(lat, lon)
+    raw_bytes = await _read_upload_limited(file, get_max_upload_bytes())
+    if not _is_supported_image_header(raw_bytes):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is empty.",
+            detail="Unsupported or invalid image format. Upload a valid JPEG, PNG, or WebP photo.",
         )
 
     # Step B: PII Anonymization via OpenCV
     try:
         sanitized_bytes, pii_blurred = blur_pii_in_image(raw_bytes)
+    except PrivacyAnonymizationError as exc:
+        logger.error("PII anonymization unavailable (fail-closed): %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Privacy anonymization service is temporarily unavailable; upload aborted to protect bystander PII.",
+        )
     except Exception as exc:
         logger.error("PII anonymization failed: %s", exc)
         raise HTTPException(
@@ -374,9 +520,32 @@ async def report_civic_garbage(
     # Step D: Point-in-Polygon Ward Resolution & Nominatim Geocoding
     authority = await resolve_authority(lat=lat, lon=lon)
 
-    # Step E: Retain the sanitized photograph behind an unguessable, short-lived link.
-    evidence_record = EVIDENCE_STORE.create(sanitized_bytes)
+    # Step D2: Spatial Deduplication check against active retained incidents (30m Haversine)
+    dup_match = EVIDENCE_STORE.find_nearby(lat=lat, lon=lon, threshold_meters=30.0)
+    duplicate_detected = dup_match is not None
+    duplicate_of = dup_match[0].token if dup_match is not None else None
+    duplicate_distance_meters = round(dup_match[1], 1) if dup_match is not None else None
+
+    # Step E: Retain the sanitized photograph behind an unguessable, short-lived link
+    # bound to the submitter's HttpOnly ownership cookie.
+    owner_token = _resolve_owner_token(request)
+    evidence_record = EVIDENCE_STORE.create(
+        sanitized_bytes,
+        owner_token=owner_token,
+        lat=float(lat),
+        lon=float(lon),
+    )
     evidence_url = build_evidence_url(request, evidence_record.token)
+    ttl_seconds = max(60, int(evidence_record.expires_at - evidence_record.created_at))
+    response.set_cookie(
+        key=OWNER_COOKIE_NAME,
+        value=owner_token,
+        max_age=ttl_seconds,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
     logger.info(
         "Retained evidence for report %s... (expires %s).",
         evidence_record.token[:8],
@@ -414,6 +583,9 @@ async def report_civic_garbage(
         "sanitized_image_b64": sanitized_image_b64,
         "report_id": evidence_record.token,
         "draft": draft,
+        "duplicate_detected": duplicate_detected,
+        "duplicate_of": duplicate_of,
+        "duplicate_distance_meters": duplicate_distance_meters,
     }
 
 
@@ -454,6 +626,7 @@ async def get_evidence(token: str) -> Response:
 )
 async def email_report(
     report_id: str,
+    request: Request,
     payload: Optional[EmailDispatchRequest] = None,
 ) -> dict[str, Any]:
     """
@@ -464,12 +637,20 @@ async def email_report(
     this endpoint cannot be used as an open email relay. The request may override the
     editable subject/body (for example after the citizen edits the letter in the UI).
     """
+    enforce_rate_limit(
+        request,
+        scope="email",
+        limit=env_positive_int("RATE_LIMIT_EMAIL_MAX", 10),
+        window_seconds=env_positive_int("RATE_LIMIT_WINDOW_SECONDS", 60),
+    )
     record = EVIDENCE_STORE.get(report_id)
     if record is None or not record.draft:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Report not found or the evidence link has expired.",
         )
+
+    _require_report_owner(request, record)
 
     if record.sent_count >= MAX_SENDS_PER_REPORT:
         raise HTTPException(
@@ -572,17 +753,50 @@ async def google_status(request: Request) -> dict[str, Any]:
     }
 
 
+async def _build_and_create_gmail_draft(
+    record: Any,
+    report_id: str,
+    session: Any,
+) -> str:
+    """Construct the photo-attached MIME message, create the Gmail draft, and return its URL."""
+    from backend.authority_router import central_grievance_email
+
+    draft = record.draft or {}
+    to_email = str(draft.get("to", "")).strip() or central_grievance_email()
+    cc_list = [str(addr).strip() for addr in draft.get("cc", []) if str(addr).strip()]
+    subject = str(draft.get("subject", "Civic Waste Complaint")).strip()
+    body = str(draft.get("body", "")).strip()
+    filename = f"civic-evidence-{report_id[:8]}.jpg"
+
+    message = build_email_message(
+        sender=session.email,
+        to=to_email,
+        cc=cc_list,
+        subject=subject,
+        body=body,
+        image_bytes=record.image_bytes,
+        filename=filename,
+    )
+    raw_message = build_raw_message(message)
+    gmail_draft = await create_gmail_draft(session.access_token, raw_message)
+
+    draft_id = str(gmail_draft.get("id", ""))
+    msg_id = ""
+    if isinstance(gmail_draft.get("message"), dict):
+        msg_id = str(gmail_draft["message"].get("id", ""))
+    return build_draft_url(session.email, draft_id=draft_id, message_id=msg_id)
+
+
 @app.get("/auth/google/start", summary="Initiate Gmail OAuth Authorization")
 async def google_start(
     request: Request,
     report_id: Optional[str] = None,
     popup: bool = False,
+    switch_account: bool = False,
 ) -> RedirectResponse:
     """
-    Redirect the user to Google's OAuth consent and account chooser.
-
-    Validates that Gmail OAuth is configured and the report is active before
-    generating a short-lived state and redirecting to accounts.google.com.
+    Reuse an active Gmail session to create the draft directly when possible,
+    or redirect the user to Google's OAuth consent and account chooser.
     """
     config = GoogleOAuthConfig.from_env()
     if config is None:
@@ -606,6 +820,21 @@ async def google_start(
             status_code=status.HTTP_410_GONE,
             detail="report expired — please submit again",
         )
+
+    if not switch_account:
+        existing_session = GMAIL_SESSIONS.get(request.cookies.get(SESSION_COOKIE_NAME))
+        if existing_session is not None:
+            try:
+                active_session = await ensure_active_session(existing_session, config)
+                draft_url = await _build_and_create_gmail_draft(record, report_id, active_session)
+                logger.info(
+                    "Reused Gmail session for %s to create draft for report %s...",
+                    active_session.email,
+                    report_id[:8],
+                )
+                return RedirectResponse(url=draft_url, status_code=status.HTTP_302_FOUND)
+            except GmailOAuthError as exc:
+                logger.info("Existing Gmail session could not be reused (%s); starting fresh OAuth.", exc)
 
     redirect_uri = _google_redirect_uri(request, config)
     state = GMAIL_STATES.create(report_id=report_id, redirect_uri=redirect_uri, popup=popup)
@@ -632,9 +861,9 @@ async def google_callback(
         )
 
     if error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Google returned error: {error}",
+        return RedirectResponse(
+            url=f"/?error={quote_plus(error)}",
+            status_code=status.HTTP_302_FOUND,
         )
 
     config = GoogleOAuthConfig.from_env()
@@ -672,26 +901,8 @@ async def google_callback(
             detail=f"Google authentication failed: {exc}",
         )
 
-    draft = record.draft
-    from backend.authority_router import central_grievance_email
-    to_email = str(draft.get("to", "")).strip() or central_grievance_email()
-    cc_list = [str(addr).strip() for addr in draft.get("cc", []) if str(addr).strip()]
-    subject = str(draft.get("subject", "Civic Waste Complaint")).strip()
-    body = str(draft.get("body", "")).strip()
-
-    filename = f"civic-evidence-{report_id[:8]}.jpg"
     try:
-        message = build_email_message(
-            sender=session.email,
-            to=to_email,
-            cc=cc_list,
-            subject=subject,
-            body=body,
-            image_bytes=record.image_bytes,
-            filename=filename,
-        )
-        raw_message = build_raw_message(message)
-        gmail_draft = await create_gmail_draft(session.access_token, raw_message)
+        draft_url = await _build_and_create_gmail_draft(record, report_id, session)
     except Exception as exc:
         logger.warning("Gmail draft creation failed for report %s...: %s", report_id[:8], exc)
         raise HTTPException(
@@ -699,15 +910,8 @@ async def google_callback(
             detail=f"Gmail draft creation failed: {exc}",
         )
 
-    draft_id = str(gmail_draft.get("id", ""))
-    msg_id = ""
-    if isinstance(gmail_draft.get("message"), dict):
-        msg_id = str(gmail_draft["message"].get("id", ""))
-
-    draft_url = build_draft_url(session.email, draft_id=draft_id, message_id=msg_id)
     logger.info(
-        "Created Gmail draft %s for report %s... in %s. Issuing 302 to Gmail.",
-        draft_id,
+        "Created Gmail draft for report %s... in %s. Issuing 302 to Gmail.",
         report_id[:8],
         session.email,
     )
@@ -746,6 +950,7 @@ class UpdateDraftRequest(BaseModel):
 )
 async def update_report_draft(
     report_id: str,
+    request: Request,
     payload: UpdateDraftRequest,
 ) -> dict[str, Any]:
     """Sync user edits from the complaint textarea into the retained draft."""
@@ -756,10 +961,13 @@ async def update_report_draft(
             detail="report expired — please submit again",
         )
 
+    _require_report_owner(request, record)
+
     if payload.body is not None:
         record.draft["body"] = payload.body.strip()
     if payload.subject is not None:
         record.draft["subject"] = payload.subject.strip()
+    EVIDENCE_STORE.set_draft(report_id, draft=record.draft)
 
     return {
         "status": "updated",
@@ -774,7 +982,9 @@ async def privacy_policy() -> HTMLResponse:
     privacy_file = Path(__file__).resolve().parent.parent / "frontend" / "privacy.html"
     if privacy_file.is_file():
         return HTMLResponse(content=privacy_file.read_text(encoding="utf-8"), status_code=200)
-    return HTMLResponse(content="<h1>Privacy Policy</h1><p>Contact: anubhav1383@gmail.com</p>", status_code=200)
+    contact = os.getenv("PRIVACY_CONTACT_EMAIL", "").strip()
+    contact_line = f"<p>Contact: {contact}</p>" if contact else ""
+    return HTMLResponse(content=f"<h1>Privacy Policy</h1>{contact_line}", status_code=200)
 
 
 # Serve Frontend Static Assets & Single Page Interface

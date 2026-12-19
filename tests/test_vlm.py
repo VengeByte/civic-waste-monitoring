@@ -132,7 +132,8 @@ async def test_schema_and_positive_garbage_detection() -> MetricCard:
         return httpx.Response(200, json=MOCK_POSITIVE_GARBAGE_PAYLOAD)
 
     start_time = time.perf_counter()
-    with patch.object(httpx.AsyncClient, "post", new=mock_post):
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test-gemini-key", "OPENROUTER_API_KEY": "test-openrouter-key"}), \
+         patch.object(httpx.AsyncClient, "post", new=mock_post):
         result = await analyze_with_vlm(image_bytes)
     latency_ms = (time.perf_counter() - start_time) * 1000.0
 
@@ -177,7 +178,8 @@ async def test_negative_detection_clean_scene() -> MetricCard:
         return httpx.Response(200, json=MOCK_NEGATIVE_CLEAN_PAYLOAD)
 
     start_time = time.perf_counter()
-    with patch.object(httpx.AsyncClient, "post", new=mock_post):
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test-gemini-key", "OPENROUTER_API_KEY": "test-openrouter-key"}), \
+         patch.object(httpx.AsyncClient, "post", new=mock_post):
         result = await analyze_with_vlm(clean_bytes)
     latency_ms = (time.perf_counter() - start_time) * 1000.0
 
@@ -232,9 +234,11 @@ async def test_provider_failover_simulation() -> MetricCard:
         timeout_seconds=10.0,
         max_retries=0,
     )
-    patched_providers = (modified_primary, DEFAULT_PROVIDERS[1])
+    openrouter_provider = next(p for p in DEFAULT_PROVIDERS if p.name == "OpenRouter")
+    patched_providers = (modified_primary, openrouter_provider)
 
-    with patch.object(httpx.AsyncClient, "post", new=mock_post):
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test-gemini-key", "OPENROUTER_API_KEY": "test-openrouter-key"}), \
+         patch.object(httpx.AsyncClient, "post", new=mock_post):
         result = await analyze_with_vlm(image_bytes, providers=patched_providers)
     latency_ms = (time.perf_counter() - start_time) * 1000.0
 
