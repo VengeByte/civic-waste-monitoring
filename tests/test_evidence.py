@@ -210,8 +210,8 @@ def test_frontend_exposes_evidence_and_gmail_draft_controls():
     response = client.get("/")
 
     assert response.status_code == 200
-    assert "Incident Address" in response.text
-    assert "Send via Gmail" in response.text
+    assert "Incident address" in response.text
+    assert "Create Gmail draft" in response.text
     assert "btn-gmail" in response.text
 
 

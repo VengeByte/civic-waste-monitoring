@@ -23,7 +23,7 @@ client = TestClient(app)
 def test_6a_frontend_serves_external_app_js_and_styles_css():
     index_res = client.get("/")
     assert index_res.status_code == 200
-    assert '<script src="/app.js"' in index_res.text
+    assert 'src="/app.js' in index_res.text
     assert '<link rel="stylesheet" href="/styles.css">' in index_res.text
 
     js_res = client.get("/app.js")
@@ -31,11 +31,12 @@ def test_6a_frontend_serves_external_app_js_and_styles_css():
     assert "MAX_CLIENT_UPLOAD_BYTES" in js_res.text
     assert "AbortController" in js_res.text
     assert "REPORT_REQUEST_TIMEOUT_MS" in js_res.text
-    assert "setTimeout(() => {\n          if (submitBtn.disabled)" not in js_res.text
+    assert "duplicate_detected" in js_res.text
+    assert "how-it-works" in js_res.text
 
     css_res = client.get("/styles.css")
     assert css_res.status_code == 200
-    assert ".fade-enter" in css_res.text
+    assert ".result-panel" in css_res.text
 
 
 # ============================================================================

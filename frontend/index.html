@@ -1,465 +1,181 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html lang="en" data-theme="light">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Civic Waste Reporter | Report Garbage to Your City Council</title>
-  <meta name="description" content="Report uncollected garbage and civic waste directly to your local municipality with automatic photo privacy protection and 1-click Gmail sending.">
-
-  <!-- Google Fonts: Plus Jakarta Sans -->
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7f3">
+  <meta name="description" content="Report uncollected garbage to your local municipality with photo analysis, map location, and Gmail complaint drafts.">
+  <title>Civic Waste Reporter | A cleaner neighbourhood starts here</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-
-  <!-- Tailwind CSS via CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['"Plus Jakarta Sans"', 'sans-serif'],
-            mono: ['"JetBrains Mono"', 'monospace'],
-          },
-          colors: {
-            brand: {
-              50: '#f0fdf4',
-              100: '#dcfce7',
-              500: '#10b981',
-              600: '#059669',
-              700: '#047857',
-              800: '#064e3b',
-              900: '#022c22',
-            }
-          }
-        }
-      }
-    }
-  </script>
-
-  <!-- Leaflet CSS & JS -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-
-  <!-- exif-js via CDN for image EXIF GPS extraction -->
-  <script src="https://cdn.jsdelivr.net/npm/exif-js"></script>
-
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
   <link rel="stylesheet" href="/styles.css">
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/exif-js"></script>
+  <script defer src="/app.js?v=3"></script>
 </head>
-<body class="bg-[#0B1120] text-slate-100 min-h-screen antialiased selection:bg-emerald-500 selection:text-white flex flex-col justify-between">
-
-  <!-- Friendly Top Bar -->
-  <header class="sticky top-0 z-40 bg-[#0B1120]/95 backdrop-blur-md border-b border-slate-800/80 shadow-sm">
-    <div class="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
-      <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center text-xl shadow-md shadow-emerald-500/20">
-          ♻️
-        </div>
-        <div>
-          <h1 class="text-base sm:text-lg font-bold tracking-tight text-white flex items-center gap-2">
-            Civic Waste Reporter
-          </h1>
-          <p class="text-xs text-slate-400 hidden sm:block">Report neighborhood garbage directly to your local city council</p>
-        </div>
-      </div>
-
-      <div class="flex items-center gap-2">
-        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 font-semibold text-xs">
-          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-          Ready to Report
-        </span>
-      </div>
+<body>
+  <a class="skip-link" href="#report-form">Skip to report</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a href="./" class="brand" aria-label="Civic Waste Reporter home">
+        <span class="brand-icon" aria-hidden="true">♻</span>
+        <span><strong>Civic<span class="brand-accent">Waste</span></strong><small>REPORTER</small></span>
+      </a>
+      <nav class="header-nav" aria-label="Main navigation">
+        <a class="nav-link active" href="#report-form">Report waste</a>
+        <a class="nav-link" href="#how-it-works">How it works</a>
+        <a class="nav-link" href="/privacy">Privacy</a>
+      </nav>
+      <button id="theme-toggle" class="icon-button" type="button" aria-label="Switch to dark theme" title="Switch theme"><span id="theme-icon" aria-hidden="true">☾</span></button>
     </div>
   </header>
 
-  <!-- Main Content Container -->
-  <main class="max-w-[1400px] w-full mx-auto px-3 sm:px-6 py-5 flex-1">
-
-    <!-- Global Alert / Error Box (Hidden by default) -->
-    <div id="error-banner" class="hidden mb-4 p-4 rounded-2xl bg-rose-950/70 border border-rose-500/40 text-rose-200 text-xs flex items-start gap-3 shadow-lg">
-      <span class="text-lg">⚠️</span>
-      <div class="flex-1">
-        <h4 class="font-bold text-rose-100" id="error-title">Notice</h4>
-        <p class="text-rose-300 text-xs mt-0.5" id="error-message">Unable to complete the action.</p>
+  <main class="shell main-content">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">Small action.<br><span>Cleaner neighbourhoods.</span></h1>
+        <p>Spot uncollected garbage? Share a photo, mark the location and prepare a complaint for your local municipal authority.</p>
+        <div class="hero-actions">
+          <a href="#report-form" class="button primary">Start a report <span aria-hidden="true">→</span></a>
+          <a href="#how-it-works" class="text-link">See how it works <span aria-hidden="true">↘</span></a>
+        </div>
       </div>
-      <button onclick="dismissError()" class="text-rose-400 hover:text-rose-200 text-xs font-bold uppercase">&times;</button>
-    </div>
+      <div class="hero-feature">
+        <div class="hero-feature-top"><span class="hero-feature-icon" aria-hidden="true">✓</span><span class="hero-feature-label">YOUR REPORT STAYS IN YOUR CONTROL</span></div>
+        <h2>From evidence to action.</h2>
+        <ul><li><span aria-hidden="true">✓</span> Photo privacy checks</li><li><span aria-hidden="true">✓</span> Location-based municipal routing</li><li><span aria-hidden="true">✓</span> Review your draft before sending</li></ul>
+        <a href="/privacy">Learn about privacy <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
 
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+    <section class="workspace" aria-label="Waste report workspace">
+      <div class="workspace-heading">
+        <div><h2>New waste report</h2><p>Complete the details below to prepare your complaint.</p></div>
+        <button class="button subtle" type="button" id="reset-btn"><span aria-hidden="true">↺</span> Reset report</button>
+      </div>
+      <ol class="stepper" aria-label="Report progress">
+        <li id="stage-photo" class="current" aria-current="step"><span class="step-number">1</span><span><strong>Photo evidence</strong><small>Add a photo</small></span></li>
+        <li id="stage-location"><span class="step-number">2</span><span><strong>Location</strong><small>Mark the spot</small></span></li>
+        <li id="stage-review"><span class="step-number">3</span><span><strong>Review &amp; send</strong><small>Prepare your complaint</small></span></li>
+      </ol>
 
-      <!-- =================================================================== -->
-      <!-- LEFT COLUMN: 2-Step Citizen Action Panel (5 cols)                   -->
-      <!-- =================================================================== -->
-      <section class="lg:col-span-5 flex flex-col">
-        <div class="bg-slate-800/50 backdrop-blur border border-slate-700/60 rounded-3xl p-5 shadow-xl flex flex-col justify-between flex-1">
-          <div>
-
-            <div class="pb-3 border-b border-slate-700/60 mb-4">
-              <h2 class="text-base font-bold text-white flex items-center gap-2">
-                <span>📝</span> Report a Waste Problem
-              </h2>
-              <p class="text-xs text-slate-400 mt-0.5">Two quick steps: add a photo, confirm where it is, and we do the rest.</p>
-            </div>
-
-            <form id="report-form" class="flex flex-col gap-4" onsubmit="handleFormSubmit(event)">
-
-              <!-- STEP 1: Big Friendly Photo Upload Area -->
-              <div>
-                <div class="flex items-center justify-between mb-2">
-                  <label class="block text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                    <span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-xs font-bold">1</span>
-                    Take or Upload a Photo
-                  </label>
-                  <span class="text-[11px] text-emerald-400 font-medium flex items-center gap-1">
-                    <span>🛡️</span> Privacy Protected
-                  </span>
-                </div>
-
-                <div id="dropzone"
-                     onclick="document.getElementById('file-input').click()"
-                     ondragover="handleDragOver(event)"
-                     ondragleave="handleDragLeave(event)"
-                     ondrop="handleDrop(event)"
-                     class="relative group border-2 border-dashed border-slate-600 hover:border-emerald-400 rounded-2xl p-5 text-center cursor-pointer transition-all bg-slate-900/50 hover:bg-slate-800/60">
-                  <input type="file" id="file-input" accept="image/*" class="hidden" onchange="handleFileSelect(event)">
-
-                  <div id="upload-prompt" class="flex flex-col items-center justify-center gap-2 py-3">
-                    <div class="w-14 h-14 rounded-2xl bg-emerald-500/10 group-hover:bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-3xl transition-transform group-hover:scale-105">
-                      📸
-                    </div>
-                    <div class="text-center">
-                      <p class="text-sm font-semibold text-slate-200">
-                        <span class="text-emerald-400 underline decoration-emerald-500/40 underline-offset-4">Click to choose photo</span> or drop it here
-                      </p>
-                      <p class="text-xs text-slate-400 mt-1">Faces and vehicle number plates are blurred automatically</p>
-                    </div>
+      <div id="error-banner" class="notice error hidden" role="alert" tabindex="-1">
+        <span class="notice-symbol" aria-hidden="true">!</span><div><strong id="error-title">Notice</strong><p id="error-message"></p></div><button type="button" class="icon-button close-button" onclick="dismissError()" aria-label="Dismiss notice">×</button>
+      </div>
+      <div id="global-notice" class="notice info hidden" role="status"><span class="notice-symbol" aria-hidden="true">i</span><div id="global-notice-text"></div><button type="button" class="icon-button close-button" onclick="hideGlobalNotice()" aria-label="Dismiss message">×</button></div>
+      <div class="workspace-grid">
+        <section class="panel report-panel" aria-label="Report details">
+          <form id="report-form" onsubmit="handleFormSubmit(event)" novalidate>
+            <div class="panel-title"><div><h2>Tell us what happened</h2></div><span class="pill neutral" id="form-state">0 of 2 ready</span></div>
+            <fieldset id="report-fields">
+              <div class="field-section">
+                <div class="field-title"><div><h3>Photo evidence <span class="required">*</span></h3><p>Choose a clear photo of the waste.</p></div><span class="pill" id="photo-status">Required</span></div>
+                <input type="file" id="file-input" accept="image/*" class="visually-hidden" onchange="handleFileSelect(event)" aria-label="Choose an incident photo" tabindex="-1">
+                <div id="dropzone" class="dropzone" onclick="openPhotoPicker(event)" ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handleDrop(event)">
+                  <div id="upload-prompt" class="upload-prompt">
+                    <span class="upload-icon" aria-hidden="true">↑</span>
+                    <strong>Drag and drop your photo here</strong>
+                    <span>or browse from your device</span>
+                    <button type="button" class="button secondary" id="choose-photo" onclick="document.getElementById('file-input').click()">Choose photo</button>
+                    <small>Image up to 10 MB</small>
                   </div>
-
-                  <!-- Client-Side Preview (Hidden initially) -->
-                  <div id="image-preview-wrapper" class="hidden relative flex flex-col items-center">
-                    <img id="image-preview" src="" alt="Selected Preview" class="w-full max-h-48 object-cover rounded-xl border border-slate-700 shadow-md">
-                    <div class="mt-2.5 flex items-center justify-between w-full text-xs text-slate-300">
-                      <span id="file-name" class="truncate max-w-[220px] font-medium text-xs text-slate-300"></span>
-                      <button type="button" onclick="clearSelectedFile(event)" class="text-rose-400 hover:text-rose-300 font-semibold text-xs bg-rose-500/10 hover:bg-rose-500/20 px-3 py-1 rounded-lg transition">
-                        Change Photo
-                      </button>
-                    </div>
+                  <div id="image-preview-wrapper" class="hidden photo-preview">
+                    <button type="button" class="photo-zoom" onclick="viewPhoto('image-preview','Original photo preview')" aria-label="Enlarge photo preview"><img id="image-preview" alt="Selected incident photo"><span>View full photo ↗</span></button>
+                    <div class="file-row"><div><strong id="file-name"></strong><small>Ready for analysis</small></div><div class="file-actions"><button type="button" class="button subtle small" onclick="document.getElementById('file-input').click()">Change</button><button type="button" class="icon-button remove-button" onclick="clearSelectedFile(event)" aria-label="Remove photo">×</button></div></div>
                   </div>
                 </div>
+                <p class="inline-note"><span aria-hidden="true">◈</span> The server checks photos for faces and number plates before preparing evidence. Review the processed image before sending.</p>
               </div>
-
-              <!-- STEP 2: Location Map & One-Tap Locate Me Button -->
-              <div>
-                <div class="flex items-center justify-between mb-2">
-                  <label class="block text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                    <span class="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-xs font-bold">2</span>
-                    Where is this located?
-                  </label>
-                  <button type="button" onclick="locateUserGPS()" class="text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 px-3 py-1 rounded-lg shadow-sm transition flex items-center gap-1.5">
-                    <span>🎯</span> Use My Location
-                  </button>
-                </div>
-
-                <!-- Leaflet Map Container -->
-                <div id="map" class="h-[250px] sm:h-[280px] w-full rounded-2xl border border-slate-700 overflow-hidden shadow-inner z-0"></div>
-
-                <!-- Simple Street Address Display -->
-                <div class="mt-2 p-2.5 rounded-xl bg-slate-900/80 border border-slate-700/80 text-xs flex items-center justify-between gap-2">
-                  <div class="flex items-center gap-2 truncate flex-1">
-                    <span class="text-sm">📍</span>
-                    <span class="text-slate-400 text-xs shrink-0">Selected Spot:</span>
-                    <span id="map-address-display" class="font-medium text-slate-200 truncate">Tap map or move pin to adjust</span>
-                  </div>
-                  <span id="exif-gps-badge" class="hidden text-[10px] font-bold text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full shrink-0">
-                    📸 Photo GPS Found
-                  </span>
-                </div>
-
-                <!-- Hidden inputs for coordinates and timestamp (handled automatically behind the scenes) -->
+              <div class="field-section location-section">
+                <div class="field-title"><div><h3>Incident location <span class="required">*</span></h3><p>Move the pin or tap the map to mark the spot.</p></div><span class="pill success" id="location-status">Pin ready</span></div>
+                <div class="map-toolbar"><button type="button" class="button secondary small" id="locate-btn" onclick="locateUserGPS()"><span aria-hidden="true">⌖</span> Use my location</button></div>
+                <div class="map-frame"><div id="map" aria-label="Map for choosing incident coordinates"></div><div id="map-fallback" class="map-fallback hidden"><strong>Map unavailable</strong><p>Enter latitude and longitude below instead.</p></div></div>
+                <div class="location-readout" aria-live="polite"><span class="pin-icon" aria-hidden="true">⌖</span><div><strong id="map-address-display">Pin location: 30.75000, 76.77000 (Chandigarh)</strong><small id="location-hint">Drag the pin, tap the map, or use your location to mark the exact waste spot.</small></div><span id="exif-gps-badge" class="pill success hidden">Photo GPS</span></div>
+                <details id="coordinate-details" class="coordinate-details">
+                  <summary>Enter coordinates manually</summary>
+                  <div class="coordinate-inputs"><label>Latitude<input id="manual-lat" type="number" min="-90" max="90" step="any" inputmode="decimal" placeholder="e.g. 28.6139"></label><label>Longitude<input id="manual-lon" type="number" min="-180" max="180" step="any" inputmode="decimal" placeholder="e.g. 77.2090"></label></div>
+                  <button type="button" class="button secondary small" onclick="applyManualCoordinates()">Set coordinates</button>
+                </details>
                 <input type="hidden" id="lat-input" value="30.750000">
                 <input type="hidden" id="lon-input" value="76.770000">
-                <input type="hidden" id="timestamp-input" value="">
+                <input type="hidden" id="timestamp-input">
               </div>
-
-              <!-- Action Button & Loading Progress -->
-              <div class="pt-2">
-                <button type="submit" id="submit-btn" class="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-emerald-500 via-emerald-600 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-bold text-sm tracking-wide shadow-lg shadow-emerald-600/30 active:scale-[0.99] transition-all flex items-center justify-center gap-2.5">
-                  <span id="btn-icon" class="text-base">✨</span>
-                  <span id="btn-text">Check Photo & Prepare Complaint</span>
-                </button>
-
-                <!-- Friendly Progress Tracker -->
-                <div id="progress-container" class="hidden mt-3 p-3.5 rounded-2xl bg-slate-900/95 border border-emerald-500/40 text-xs shadow-xl">
-                  <div class="flex items-center gap-2.5 text-emerald-300 font-semibold mb-2">
-                    <svg class="animate-spin h-4 w-4 text-emerald-400 shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                    </svg>
-                    <span id="progress-step-text">Blurring private faces & checking garbage...</span>
-                  </div>
-                  <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden border border-slate-700/50">
-                    <div id="progress-bar" class="bg-gradient-to-r from-emerald-400 via-teal-400 to-cyan-400 h-2 rounded-full transition-all duration-700 w-1/3 animate-pulse"></div>
-                  </div>
-                  <div class="flex justify-between items-center mt-2 text-[10px] text-slate-400">
-                    <span id="substep-1" class="text-emerald-400 font-semibold">1. Blurring Faces</span>
-                    <span id="substep-2" class="text-slate-500">2. Checking Waste</span>
-                    <span id="substep-3" class="text-slate-500">3. Finding City Office</span>
-                  </div>
-                </div>
-              </div>
-
-            </form>
-          </div>
-        </div>
-      </section>
-
-      <!-- =================================================================== -->
-      <!-- RIGHT COLUMN: Friendly Results & Instant Send Panel (7 cols)       -->
-      <!-- =================================================================== -->
-      <section class="lg:col-span-7 flex flex-col justify-between">
-
-        <!-- Default Friendly Welcome State (Before submission) -->
-        <div id="empty-state" class="bg-slate-800/40 border border-slate-700/50 rounded-3xl p-6 sm:p-8 flex flex-col justify-between flex-1">
-          <div>
-            <div class="pb-3 border-b border-slate-700/60 mb-6">
-              <h3 class="text-base font-bold text-slate-200 flex items-center gap-2">
-                <span>🌟</span> How It Works
-              </h3>
-              <p class="text-xs text-slate-400 mt-0.5">We make reporting neighborhood waste completely effortless in 3 simple steps.</p>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-              <div class="p-4 rounded-2xl bg-slate-900/60 border border-slate-700/60 flex flex-col items-start gap-2">
-                <div class="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center text-xl">
-                  📸
-                </div>
-                <h4 class="text-sm font-bold text-slate-200">1. Take a Photo</h4>
-                <p class="text-xs text-slate-400 leading-relaxed">Upload any picture of uncollected garbage or trash piles. Any human faces or license plates are blurred automatically.</p>
-              </div>
-
-              <div class="p-4 rounded-2xl bg-slate-900/60 border border-slate-700/60 flex flex-col items-start gap-2">
-                <div class="w-10 h-10 rounded-xl bg-teal-500/10 text-teal-400 flex items-center justify-center text-xl">
-                  🏛️
-                </div>
-                <h4 class="text-sm font-bold text-slate-200">2. We Find Your City Council</h4>
-                <p class="text-xs text-slate-400 leading-relaxed">Our system identifies the exact Municipal Corporation and Sanitary Inspector in charge of your street.</p>
-              </div>
-
-              <div class="p-4 rounded-2xl bg-slate-900/60 border border-slate-700/60 flex flex-col items-start gap-2">
-                <div class="w-10 h-10 rounded-xl bg-red-500/10 text-red-400 flex items-center justify-center text-xl">
-                  ✉️
-                </div>
-                <h4 class="text-sm font-bold text-slate-200">3. Send via Gmail</h4>
-                <p class="text-xs text-slate-400 leading-relaxed">Click one button to open Gmail. The official complaint and your photo evidence are already loaded. Just click Send!</p>
+            </fieldset>
+            <div class="submit-area">
+              <button type="submit" id="submit-btn" class="button primary wide"><span id="btn-text">Analyze photo &amp; prepare report</span><span id="btn-icon" aria-hidden="true">→</span></button>
+              <p id="submit-hint" class="field-hint">Add a photo to continue. The current map pin location is used automatically.</p>
+              <div id="progress-container" class="progress-container hidden" role="status">
+                <div class="progress-label"><span class="spinner" aria-hidden="true"></span><strong id="progress-step-text">Analyzing your photo…</strong></div>
+                <div class="progress-track" role="progressbar" aria-label="Processing report"><div id="progress-bar"></div></div>
+                <p>Checking privacy, identifying waste and finding the responsible authority. This may take a moment.</p>
+                <button type="button" class="button subtle small" id="cancel-btn" onclick="cancelAnalysis()">Cancel request</button>
               </div>
             </div>
+          </form>
+        </section>
 
-            <div class="p-4 rounded-2xl bg-emerald-950/20 border border-emerald-500/25 flex items-center gap-3">
-              <div class="text-2xl">🇮🇳</div>
-              <p class="text-xs text-emerald-200/90 leading-relaxed">
-                <strong class="text-emerald-300">Pan-India Support:</strong> Covers city municipal corporations, towns, and district urban boards across all 28 Indian States and 8 Union Territories.
-              </p>
+        <section class="review-column" id="review-panel" aria-label="Report review">
+          <div id="empty-state" class="panel review-empty">
+            <div class="panel-title"><div><h2>Your report preview</h2></div><span class="pill neutral" id="preview-status">Not ready</span></div>
+            <div class="preview-placeholder">
+              <div class="preview-illustration" aria-hidden="true"><div class="paper-shadow"></div><div class="paper"><div class="paper-circle">✓</div><i></i><i></i><i></i><div class="paper-chip"><b></b> <span></span></div></div><div class="float-pin">⌖</div></div>
+              <h3 id="preview-heading">Ready when you are.</h3><p id="preview-description">Add evidence and a location. We’ll check the photo, identify the correct reporting authority, and prepare a draft for you.</p>
+            </div>
+            <div class="checklist" aria-label="Report checklist">
+              <div><span class="checklist-icon" id="check-photo" aria-hidden="true">○</span><div><strong>Photo uploaded</strong><small id="check-photo-text">Waiting for incident photo</small></div></div>
+              <div><span class="checklist-icon" id="check-location" aria-hidden="true">○</span><div><strong>Location ready</strong><small id="check-location-text">Using current map pin</small></div></div>
+              <div><span class="checklist-icon" id="check-review" aria-hidden="true">○</span><div><strong>Complaint ready</strong><small id="check-review-text">Available after analysis</small></div></div>
             </div>
           </div>
 
-          <div class="pt-4 border-t border-slate-800/80 mt-6 flex items-center justify-between text-xs text-slate-500">
-            <span>Choose a photo on the left to begin...</span>
-            <span class="text-emerald-400 font-medium">Ready</span>
-          </div>
-        </div>
-
-        <!-- Clean Area Detected Card (Revealed if garbage_detected == false) -->
-        <div id="negative-result" class="hidden fade-enter bg-slate-800/70 border border-emerald-500/40 rounded-3xl p-6 shadow-2xl flex-1">
-          <div class="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-200 flex items-start gap-3.5">
-            <div class="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-xl shrink-0">
-              ✓
-            </div>
-            <div>
-              <h4 class="font-bold text-base text-emerald-300">Good News! No Garbage Detected Here</h4>
-              <p class="text-xs text-emerald-200/80 mt-1">
-                The image was checked and appears clean. There is no uncollected civic waste or illegal dumping found.
-              </p>
-            </div>
+          <div id="negative-result" class="panel result-panel hidden" tabindex="-1">
+            <div class="panel-title"><div><span class="section-kicker">ANALYSIS COMPLETE</span><h2>No waste detected</h2></div><span class="pill success">Checked</span></div>
+            <div class="notice success"><span class="notice-symbol" aria-hidden="true">✓</span><div><strong>Nothing to report from this image.</strong><p>The analysis did not identify uncollected waste. If waste is present, try another, clearer photo.</p></div></div>
+            <figure class="evidence-figure"><button type="button" class="photo-zoom" onclick="viewPhoto('negative-preview-img','Processed photo')" aria-label="Enlarge processed photo"><img id="negative-preview-img" alt="Processed incident photo"><span>Enlarge ↗</span></button><figcaption id="negative-pii-badge" class="pill neutral">Privacy checked</figcaption></figure>
+            <button type="button" class="button secondary wide" onclick="chooseAnotherPhoto()">Try another photo <span aria-hidden="true">→</span></button>
           </div>
 
-          <div class="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <p class="text-xs font-bold text-slate-300 mb-2">Photo Checked:</p>
-              <img id="negative-preview-img" src="" alt="Sanitized Preview" class="w-full h-48 object-cover rounded-2xl border border-slate-700 bg-slate-900">
-            </div>
-            <div class="flex flex-col justify-center gap-3 p-4 bg-slate-900/60 rounded-2xl border border-slate-700/60 text-xs">
-              <div>
-                <span class="text-slate-400 text-xs block">Area Status:</span>
-                <span class="text-emerald-400 font-bold text-sm">Clean Area Confirmed</span>
+          <div id="positive-result" class="result-stack hidden" tabindex="-1">
+            <article class="panel result-panel">
+              <div class="panel-title"><div><span class="section-kicker">ANALYSIS COMPLETE</span><h2>Waste detected</h2></div><span id="severity-badge" class="pill warning">Severity</span></div>
+              <div class="result-summary">
+                <figure class="evidence-figure"><button type="button" class="photo-zoom" onclick="viewPhoto('sanitized-img','Processed evidence')" aria-label="Enlarge processed evidence"><img id="sanitized-img" alt="Processed photo evidence"><span>Enlarge ↗</span></button><figcaption id="pii-status-badge" class="pill neutral">Privacy checked</figcaption><button id="download-photo-btn" type="button" class="button subtle small" onclick="downloadEvidence()">Download evidence ↓</button></figure>
+                <div class="summary-data"><div><span class="data-label">Waste identified</span><div id="waste-tags" class="tags"></div></div><div id="confidence-row" class="hidden"><span class="data-label">Model confidence</span><strong id="confidence-val"></strong><div class="confidence-track"><span id="confidence-meter"></span></div></div><div><span class="data-label">Incident address</span><p id="resolved-address-text" class="address-text">—</p></div></div>
               </div>
-              <div>
-                <span class="text-slate-400 text-xs block">Action Needed:</span>
-                <span class="text-slate-300">None required — no complaint drafted.</span>
+              <div class="authority-card">
+                <div class="field-title"><div><span class="data-label">Suggested reporting authority</span><h3 id="jurisdiction-name">—</h3><p id="ward-name"></p></div><span id="routing-tier-badge" class="pill neutral hidden"></span></div>
+                <p class="field-hint" id="match-basis"></p>
+                <p class="notice warning hidden" id="routing-review-warning" role="status"></p>
+                <div class="contact-row"><span id="officer-label">Office email</span><strong id="officer-email">—</strong></div>
+                <div class="contact-row" id="helpline-row"><span>Helpline</span><strong id="officer-helpline">—</strong></div>
+                <a id="municipal-website" href="#" target="_blank" rel="noopener noreferrer" class="text-link hidden">Visit municipal portal ↗</a>
               </div>
-              <div id="negative-pii-badge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-slate-800 text-slate-300 border border-slate-700 w-fit">
-                🛡️ Privacy Checked
-              </div>
-            </div>
+            </article>
+            <article class="panel result-panel">
+              <div class="panel-title"><div><h2>Review complaint</h2><p>Check the recipient, revise the text, then open a Gmail draft.</p></div><button type="button" onclick="copyComplaintText()" class="button secondary small"><span id="copy-btn-icon" aria-hidden="true">▤</span><span id="copy-btn-text">Copy</span></button></div>
+              <label for="complaint-textarea" class="data-label">Editable complaint text</label><textarea id="complaint-textarea" rows="9" oninput="updateDraftCount()" placeholder="Complaint text appears here"></textarea>
+              <div class="draft-toolbar"><small id="draft-count" aria-live="polite">0 characters</small><button class="button subtle small" type="button" onclick="downloadComplaint()">Download text ↓</button></div>
+              <button type="button" id="btn-gmail" onclick="sendViaGmail()" class="button primary wide"><span aria-hidden="true">✉</span><span>Create Gmail draft</span><span aria-hidden="true">↗</span></button>
+              <p id="gmail-account-note" class="field-hint">Checking Gmail integration…</p>
+              <p id="email-status" class="notice hidden" role="status"></p>
+              <p class="inline-note">Your report is not sent automatically. Review the draft and its attachment in Gmail, then send it yourself.</p>
+            </article>
           </div>
-        </div>
-
-        <!-- Waste Found Card (Positive Detection) -->
-        <div id="positive-result" class="hidden fade-enter flex flex-col gap-4 flex-1">
-
-          <!-- Main Status Card -->
-          <div class="bg-slate-800/80 border border-slate-700/70 rounded-3xl p-5 shadow-xl">
-            <div class="flex flex-wrap items-center justify-between gap-2.5 pb-3 border-b border-slate-700/60 mb-4">
-              <div class="flex items-center gap-2.5">
-                <span class="w-3 h-3 rounded-full bg-rose-500 animate-ping"></span>
-                <div>
-                  <h3 class="text-base font-bold text-white">Waste Issue Confirmed</h3>
-                  <p class="text-xs text-slate-400">We have identified your municipal office and prepared your complaint letter.</p>
-                </div>
-              </div>
-
-              <!-- PII Redaction Badge -->
-              <span id="pii-status-badge" class="px-3 py-1 rounded-full text-xs font-semibold border flex items-center gap-1.5">
-                <!-- Dynamically populated -->
-              </span>
-            </div>
-
-            <!-- Bento Summary Grid -->
-            <div class="grid grid-cols-1 md:grid-cols-12 gap-4">
-
-              <!-- Photo Thumbnail (5 cols) -->
-              <div class="md:col-span-5 flex flex-col gap-1.5">
-                <span class="text-xs font-bold text-slate-300">Photo Evidence:</span>
-                <div class="relative group rounded-2xl overflow-hidden border border-slate-700 shadow-md">
-                  <img id="sanitized-img" src="" alt="Sanitized Photo" class="w-full h-52 object-cover bg-slate-900">
-                  <div class="absolute bottom-2 left-2 bg-slate-950/85 backdrop-blur px-2.5 py-1 rounded-lg text-[10px] font-semibold text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                    <span>🛡️</span> Privacy Blurred
-                  </div>
-                </div>
-              </div>
-
-              <!-- Municipality & Waste Details (7 cols) -->
-              <div class="md:col-span-7 flex flex-col justify-between gap-3 text-xs">
-
-                <!-- Priority & Level -->
-                <div class="flex items-center justify-between gap-2">
-                  <div class="flex items-center gap-2">
-                    <span class="text-slate-400 text-xs">Waste Level:</span>
-                    <span id="severity-badge" class="inline-block px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wide">
-                      <!-- Populated -->
-                    </span>
-                  </div>
-                  <!-- Subtle confidence indicator -->
-                  <span id="confidence-val" class="hidden"></span>
-                </div>
-
-                <!-- Destination Municipality -->
-                <div class="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-700/70">
-                  <div class="flex items-center justify-between gap-2 flex-wrap">
-                    <span class="text-[11px] text-slate-400 font-semibold">Reporting Directly To:</span>
-                    <span id="routing-tier-badge" class="hidden px-2 py-0.5 rounded-full text-[10px] font-semibold border"></span>
-                  </div>
-                  <h4 class="font-bold text-slate-100 text-sm mt-0.5" id="jurisdiction-name">--</h4>
-                  <p class="text-xs text-emerald-400 font-semibold mt-0.5" id="ward-name">--</p>
-                  <p class="text-[11px] text-slate-400 mt-1" id="match-basis"></p>
-                  <p id="routing-review-warning" class="hidden mt-1.5 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2 py-1"></p>
-                  <a id="municipal-website" href="#" target="_blank" rel="noopener noreferrer" class="hidden mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-teal-300 hover:text-teal-200 underline">Visit City Portal ↗</a>
-                </div>
-
-                <!-- Contact & Helpline -->
-                <div class="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-700/70 flex flex-col gap-1.5">
-                  <span class="text-[11px] text-slate-400 font-semibold">Municipal Office Contact:</span>
-                  <div class="flex items-center justify-between text-xs text-slate-200">
-                    <span id="officer-label">Email:</span>
-                    <span class="font-mono text-emerald-400 font-semibold truncate max-w-[220px]" id="officer-email">--</span>
-                  </div>
-                  <div id="helpline-row" class="flex items-center justify-between text-xs text-slate-200">
-                    <span>Official Helpline:</span>
-                    <span class="font-mono text-teal-300 font-bold" id="officer-helpline">--</span>
-                  </div>
-                </div>
-
-                <!-- Waste Category Tags -->
-                <div>
-                  <span class="text-[11px] text-slate-400 font-semibold mb-1 block">Items Identified:</span>
-                  <div id="waste-tags" class="flex flex-wrap gap-1.5">
-                    <!-- Populated pills -->
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-            <!-- Incident Address Bar -->
-            <div class="mt-4 pt-3.5 border-t border-slate-800 text-xs">
-              <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-700 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 truncate flex-1">
-                  <span class="text-base">📍</span>
-                  <span class="text-slate-400 text-xs shrink-0">Incident Address:</span>
-                  <span class="font-medium text-slate-200 text-xs truncate" id="resolved-address-text">--</span>
-                </div>
-                <span class="text-xs font-semibold text-emerald-400 bg-emerald-500/15 border border-emerald-500/25 px-2.5 py-1 rounded-full shrink-0 flex items-center gap-1">
-                  <span>📎</span> Photo Attached
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Official Complaint Letter & 1-Click Send Button -->
-          <div class="bg-slate-800/80 border border-slate-700/70 rounded-3xl p-5 shadow-xl flex flex-col gap-3 flex-1 justify-between">
-            <div>
-              <div class="flex items-center justify-between pb-2.5 border-b border-slate-700/60 mb-2.5">
-                <div>
-                  <h3 class="text-sm font-bold text-white flex items-center gap-2">
-                    <span>📝</span> Prepared Complaint Letter
-                  </h3>
-                  <p class="text-xs text-slate-400">You can edit the text below if you wish to add personal details.</p>
-                </div>
-
-                <!-- Copy to Clipboard Button -->
-                <div class="relative">
-                  <button type="button" onclick="copyComplaintText()" class="text-xs font-semibold px-3 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 flex items-center gap-1.5 transition">
-                    <span id="copy-btn-icon">📋</span>
-                    <span id="copy-btn-text">Copy Text</span>
-                  </button>
-                  <div id="copy-tooltip" class="hidden absolute right-0 -top-8 px-2.5 py-1 rounded bg-emerald-500 text-slate-950 text-xs font-bold shadow-lg whitespace-nowrap">
-                    ✓ Copied!
-                  </div>
-                </div>
-              </div>
-
-              <textarea id="complaint-textarea" rows="7" class="w-full bg-slate-900/90 border border-slate-700 rounded-2xl p-3.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-500 leading-relaxed resize-y"></textarea>
-            </div>
-
-            <!-- ONE-CLICK GMAIL DISPATCH ACTION -->
-            <div class="pt-1">
-              <button type="button" id="btn-gmail" onclick="sendViaGmail()" class="w-full py-4 px-6 rounded-2xl bg-[#EA4335] hover:bg-[#d9382b] text-white font-bold text-sm tracking-wide shadow-lg shadow-red-500/30 active:scale-[0.99] transition flex items-center justify-center gap-2.5 disabled:opacity-60 disabled:cursor-not-allowed">
-                <span class="text-base">✉️</span> Open in Gmail & Send
-              </button>
-
-              <!-- Delivery status -->
-              <p id="email-status" class="hidden mt-2 p-2.5 rounded-xl text-xs border"></p>
-              <p id="gmail-account-note" class="text-xs text-slate-400 mt-2 text-center">
-                Gmail opens with your complaint and photo already attached. Just review and hit Send!
-              </p>
-            </div>
-
-          </div>
-
-        </div>
-
-      </section>
-
-    </div>
-
+          <aside class="help-panel" id="how-it-works">
+            <h2>How it works</h2>
+            <details open><summary>What photos should I upload?</summary><p>Use a well-lit, clear photo showing the waste and its surroundings. Avoid close-ups of people or private documents.</p></details>
+            <details><summary>How is the municipality identified?</summary><p>The backend matches your selected coordinates to an available municipal boundary or regional fallback. Always verify the suggested recipient.</p></details>
+            <details><summary>Will my complaint send automatically?</summary><p>No. When Gmail is configured, the app requests a draft. You review the content and press Send yourself. You can also copy or download the prepared complaint.</p></details>
+          </aside>
+        </section>
+      </div>
+    </section>
   </main>
 
-  <!-- Clean Citizen Footer -->
-  <footer class="border-t border-slate-800/80 bg-[#0B1120] py-3 text-center text-xs text-slate-500">
-    Civic Waste Reporter &bull; Clean Neighborhoods &bull; Direct Municipal Officer Dispatch &bull; <a href="/privacy" class="text-slate-400 hover:text-emerald-400 underline transition">Privacy Policy</a>
-  </footer>
-
-  <!-- JavaScript Logic -->
-  <script src="/app.js" defer></script>
-
+  <footer class="site-footer"><div class="shell footer-inner"><span>© Civic Waste Reporter</span><span>Built for cleaner communities.</span><a href="/privacy">Privacy policy ↗</a></div></footer>
+  <dialog id="photo-dialog" class="photo-dialog" aria-labelledby="dialog-title"><div class="dialog-bar"><strong id="dialog-title">Photo preview</strong><button type="button" class="icon-button" onclick="closePhoto()" aria-label="Close photo preview">×</button></div><img id="dialog-image" alt="Enlarged photo"><button type="button" class="button secondary" onclick="closePhoto()">Close preview</button></dialog>
+  <div id="toast" class="toast hidden" role="status"></div>
 </body>
 </html>
