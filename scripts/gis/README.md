@@ -1,29 +1,44 @@
-# GIS acquisition pipeline
+# Municipal Boundary Map Builder (`scripts/gis/`)
 
-Offline data-preparation tooling for the countrywide municipal corporation directory.
-It parses the source text file, queries OpenStreetMap (Nominatim + Overpass), validates
-polygons, and writes the routing dataset consumed by `backend/`.
+This folder holds the **offline tools** that collect, clean, and double-check the city boundary shapes used by Civic Waste Reporter.
 
-This directory is **not** imported by the FastAPI app. It only produces committed data
-files under `backend/data/municipal/`.
+> **Important:** The live FastAPI web app never imports or runs these scripts. You only run them occasionally on your own machine to regenerate the ready-made map files inside `backend/data/municipal/`.
+
+---
+
+## What It Does in Plain Terms
+
+When a citizen drops a pin on the map, the app needs to know which city corporation that pin falls inside. These scripts:
+
+1. Read the master list of **54 Indian municipal corporations** (`scripts/gis/input/countrywide_municipal_corporation_directory.txt`).
+2. Look up each city's outline using **OpenStreetMap** (Nominatim + Overpass), while carefully respecting OpenStreetMap's speed limits.
+3. Swap in cleaner, community-drawn maps from **DataMeet** for 11 cities where OpenStreetMap was missing or incomplete.
+4. Reject obvious mistakes (like accidentally grabbing an entire state boundary, or a tiny single building).
+5. Save the validated maps, contact info, and a quality-assurance report directly into `backend/data/municipal/`.
+
+---
 
 ## Setup
 
-Use the project virtual environment:
+Install the optional GIS packages into your project virtual environment:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r scripts\gis\requirements-gis.txt
 ```
 
-## 1. Parse-only check (no network)
+---
 
-Always run this first. It must report **54 records**:
+## How to Run It
+
+### 1. Quick offline check (no internet needed)
+Confirms the input directory still parses cleanly into **54 records**:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\gis\build_municipal_dataset.py --parse-only
 ```
 
-## 2. Smoke test against two corporations
+### 2. Test on just two cities
+Good for checking that everything behaves properly before doing a long run:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\gis\build_municipal_dataset.py `
@@ -31,17 +46,15 @@ Always run this first. It must report **54 records**:
   --user-agent "CivicComplaintRouting/1.0 (YOUR_EMAIL@example.com)"
 ```
 
-Inspect `backend/data/municipal/review_report.csv` and `manifest.json` before running
-the full set.
+Look over `backend/data/municipal/review_report.csv` and `manifest.json` afterward.
 
-## 3. Full acquisition
-
+### 3. Build the full dataset
 ```powershell
 .\.venv\Scripts\python.exe scripts\gis\build_municipal_dataset.py `
   --user-agent "CivicComplaintRouting/1.0 (YOUR_EMAIL@example.com)"
 ```
 
-To build the app dataset — 30 covered records only — add:
+To keep **only** cities with usable boundary shapes (the 30 cities shipped with the live app), add `--covered-only`:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\gis\build_municipal_dataset.py `
@@ -49,105 +62,85 @@ To build the app dataset — 30 covered records only — add:
   --user-agent "CivicComplaintRouting/1.0 (YOUR_EMAIL@example.com)"
 ```
 
-`--covered-only` drops records without geometry and writes the excluded names to
-`manifest.json → excluded_missing`.
+**Good to know:** Runs are paced just above 1 request per second to be polite to OpenStreetMap, and progress is saved after every city in `.cache/gis/checkpoint.json` (ignored by Git). If your internet drops, just re-run the same command to pick up where you left off. Add `--force-refresh` only if you want to discard cached responses and re-fetch from scratch.
 
-The run is rate-limited to slightly over one request per second, caches every raw
-response, and checkpoints after each corporation. If interrupted, rerun the same
-command; completed entries are restored from `.cache/gis/checkpoint.json`.
+---
 
-Use `--force-refresh` only when you intentionally want to bypass the cache.
+## DataMeet Community Overrides (11 Cities)
 
-## DataMeet overrides
+For 11 cities, OpenStreetMap either lacked a clean municipal corporation outline or only had district/subdistrict borders. In those cases, the script uses verified community GeoJSON files from DataMeet:
 
-The 11 DataMeet-backed corporations are applied as **manual overrides**, not as
-Nominatim/Overpass results:
+* **List of overrides:** [`datameet_sources.json`](datameet_sources.json)
+* **Local map files:** [`vendor/datameet/`](vendor/datameet/)
+* **Required credit:** [`vendor/datameet/ATTRIBUTION.md`](vendor/datameet/ATTRIBUTION.md)
 
-- Manifest: [`datameet_sources.json`](datameet_sources.json)
-- Files: [`vendor/datameet/`](vendor/datameet/)
-- Attribution: [`vendor/datameet/ATTRIBUTION.md`](vendor/datameet/ATTRIBUTION.md)
+The pipeline automatically:
+* Fixes invalid polygon shapes with `make_valid` (needed for Vadodara).
+* Merges individual ward polygons into one clean city outline using `unary_union` (Mumbai, Pune, PCMC, Ahmedabad, Vadodara, Coimbatore).
+* Marks each result as `boundary_quality="community"` (`verified_community`) with its CC BY 4.0 credit.
 
-Each override is keyed by the same corporation `id` used in
-`municipal_corporations.json`. The pipeline:
+To add another DataMeet city later, place its GeoJSON under `vendor/datameet/`, add an entry to `datameet_sources.json` matching its corporation `id`, and re-run the script.
 
-1. Loads a single `Feature` or a `FeatureCollection`.
-2. Repairs invalid ward geometry with `make_valid` (needed for Vadodara).
-3. Dissolves wards with `unary_union` (Mumbai, Pune, PCMC, Ahmedabad, Vadodara,
-   Coimbatore).
-4. Bypasses both the network and the checkpoint, so re-running upgrades a previously
-   missing record without re-querying.
+---
 
-Overrides are marked `boundary_quality="community"`, `confidence="medium"`, and carry
-the DataMeet source URL and CC BY 4.0 attribution.
+## What Gets Generated (`backend/data/municipal/`)
 
-To add another DataMeet city: copy the GeoJSON into `vendor/datameet/`, add an entry to
-`datameet_sources.json`, verify the corporation `id`, and rerun.
-
-## Outputs
-
-Written to `backend/data/municipal/`:
-
-| File | Purpose |
+| File | What's inside |
 |---|---|
-| `municipal_corporations.json` | Contacts, aliases, centroid, boundary status |
-| `municipal_boundaries.geojson` | RFC 7946 polygons; `geometry: null` when missing |
-| `review_report.csv` | Per-corporation QA table with manual-review flags |
-| `manifest.json` | Query audit log, failures, rejection reasons |
+| `municipal_corporations.json` | Office emails, helplines, websites, aliases, centroids, and `boundary_status` |
+| `municipal_boundaries.geojson` | Clean city outline shapes (`geometry: null` when a city isn't covered yet) |
+| `review_report.csv` | Spreadsheet-friendly QA checklist flagging any shaky matches |
+| `manifest.json` | Audit log of stats, skipped cities, and clean repo-relative `input_file` paths |
 
-Raw HTTP responses and checkpoints live in `.cache/gis/` and are gitignored.
+*(Raw cached responses and checkpoints stay in `.cache/gis/` and are never committed.)*
 
-## Validation rules
+---
 
-- Geometry must be a valid, non-empty Polygon/MultiPolygon.
-- State/district boundaries (`admin_level` 2–6), district/tehsil names, and polygons
-  larger than 3,000 km² are rejected.
-- Polygons smaller than 1.5 km² are rejected as ward/building-scale.
-- Coastal polygons whose mathematical centroid falls outside the land area are **kept**;
-  a representative point is used and the record is flagged for manual review.
-- Missing boundaries are emitted with `geometry: null`, never invented.
+## Built-In Sanity Checks
 
-## After the run
+Before accepting any city outline, the script checks that it:
+* Is a valid, non-empty `Polygon` or `MultiPolygon`.
+* Is not a state/district border (`admin_level` 2–6) and is smaller than **3,000 km²**.
+* Is larger than **1.5 km²** (filters out tiny ward or building shapes).
+* Handles coastal cities safely by picking an interior point if the geometric center falls in the water (flagged for review).
+* Never invents fake outlines — missing cities stay honestly recorded as missing.
 
-1. Check `manifest.json` summary counts against `review_report.csv`.
-2. Open the GeoJSON in QGIS or geojson.io.
-3. Manually verify Mumbai, Delhi/NDMC, Bengaluru, Pune/PCMC, Chennai, Kolkata,
-   Hyderabad, and Chandigarh.
-4. Correct any `needs_manual_review` records before wiring the dataset into the API.
+---
 
-### Current coverage (2026-10-28)
+## Current City Coverage & Quality Audit
 
-After the DataMeet overrides, **30 of 54** cities have usable polygons. The checked-in
-dataset is built with `--covered-only`, so the 24 missing cities are excluded from the
-app output and listed in `manifest.json → excluded_missing`.
+Out of **54** Indian municipal corporations on the list, **30 currently have usable city polygons** (and all 30 have syntactically validated email addresses):
 
-The 11 DataMeet-backed records are Mumbai, Pune, PCMC, Ahmedabad, Vadodara, Lucknow,
-Kanpur, Kochi, Faridabad, Chandigarh, and Coimbatore. They are marked
-`boundary_quality="community"`, `confidence="medium"`, and carry the DataMeet source
-URL and CC BY 4.0 attribution.
+* **11 `verified_community`** (DataMeet): Mumbai, Pune, PCMC, Ahmedabad, Vadodara, Lucknow, Kanpur, Kochi, Faridabad, Chandigarh, and Coimbatore.
+* **2 `verified_osm`** (clean Overpass matches): Jaipur and Bhubaneswar.
+* **17 `needs_review`** (flagged in `review_report.csv`): 13 matched through a broader city-name fallback query, plus 4 Overpass matches (Agra, Bhopal, Indore, Gwalior).
 
-The 24 excluded cities are: Nashik, Hubli-Dharwad, Warangal, Visakhapatnam, Surat,
-Rajkot, Ghaziabad, Varanasi, Howrah, Asansol, Gaya, Ludhiana, Amritsar, Gurugram,
-Thiruvananthapuram, Cuttack, Ranchi, Raipur, Guwahati, Dehradun, Shimla, Srinagar,
-Jammu, and Puducherry.
+The **24 cities without polygons yet** (listed under `manifest.json → excluded_missing`) are: Nashik, Hubli-Dharwad, Warangal, Visakhapatnam, Surat, Rajkot, Ghaziabad, Varanasi, Howrah, Asansol, Gaya, Ludhiana, Amritsar, Gurugram, Thiruvananthapuram, Cuttack, Ranchi, Raipur, Guwahati, Dehradun, Shimla, Srinagar, Jammu, and Puducherry.
 
-> **Runtime Handoff (Tier 3 Integration)**: While these 24 cities currently lack granular GIS polygon boundaries in `municipal_boundaries.geojson`, the live application's 4-tier routing engine does **not** drop them. Coordinates in these cities (and across any unmapped location in India) are resolved via **Tier 3: Pan-India State & City Authority Router** ([`backend/state_authority_router.py`](../../backend/state_authority_router.py)), which maps city names, district bounds, and state nodal Directorates of Urban Local Bodies across all 28 States and 8 Union Territories before falling back to Tier 4.
+### What happens to pins outside those 30 polygons?
+They are **never dropped**:
+* At runtime, [`backend/municipal_directory.py`](../../backend/municipal_directory.py) passes each city's `boundary_status` and `needs_manual_review` flag straight to the app so citizens see a clear confidence badge and a reminder to verify the email on any `needs_review` city.
+* Pins outside all 30 shapes automatically fall through to **Tier 3** ([`backend/state_authority_router.py`](../../backend/state_authority_router.py)), which checks OpenStreetMap's structured address details (`address_dict`), curated city keywords, official state Urban Local Body directorates across all 28 States & 8 UTs, and verified `.gov`/`.nic` CSV CC contacts (with rough GPS bounding boxes as a flagged low-confidence backup).
+* Truly unmapped locations land on **Tier 4**, which stays neutral unless `CENTRAL_GRIEVANCE_EMAIL` is set and links to India's official **CPGRAMS** portal (`https://pgportal.gov.in`).
 
-This is an OpenStreetMap and DataMeet coverage gap, not a pipeline failure. For example,
-OSM has Pune's district (`admin_level=5`) and subdistrict (`admin_level=6`) but no PMC
-municipal boundary. DataMeet fills Pune; the excluded cities would need official ULB
-polygons or manual GeoJSON overrides to be routed directly.
+---
 
-## Data source and licence
+## After Running the Script
 
-Boundary data comes from OpenStreetMap contributors (ODbL) and, for the 11 override
-cities, from the DataMeet Municipal Spatial Data project (CC BY 4.0). Attribution must
-be shown wherever the boundaries are displayed or redistributed. Respect the
-[Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/) and
-the Overpass API usage policy; always use a real contact address in the User-Agent.
+1. Compare counts in `manifest.json` against `review_report.csv`.
+2. Preview `municipal_boundaries.geojson` in QGIS or [geojson.io](https://geojson.io).
+3. Double-check major cities (Mumbai, Delhi/NDMC, Bengaluru, Pune/PCMC, Chennai, Kolkata, Hyderabad, Chandigarh) and review any `needs_manual_review` rows.
 
-DataMeet attribution:
+---
 
-> Maps provided by Spatial Data of Municipalities (Maps) Project by DataMeet.
+## Data Sources & Attribution
+
+* Boundary shapes come from **OpenStreetMap contributors** (ODbL 1.0) and, for the 11 override cities, the **DataMeet Municipal Spatial Data** project (**CC BY 4.0**).
+* Please respect the [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/) and Overpass API guidelines — always include a real contact email in `--user-agent`.
+
+Required DataMeet credit:
+
+> Maps provided by Spatial Data of Municipalities (Maps) Project by DataMeet.  
 > Made available under CC BY 4.0.
 
-See [`vendor/datameet/ATTRIBUTION.md`](vendor/datameet/ATTRIBUTION.md).
+See [`vendor/datameet/ATTRIBUTION.md`](vendor/datameet/ATTRIBUTION.md) for the full list of vendored files.
